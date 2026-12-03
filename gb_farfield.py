@@ -8,9 +8,13 @@ Section II: "GB Expansion for the Feed Antenna Radiation"
 1. 覆盖反射面的圆锥半张角 theta_max（图 3）
 2. 波束参数选取规则（式 (13)-(19)）：
    - 反射面光斑半径窗口（式 19）：4 * d_f / k <= w^2 <= D^2 / 16
+   - 高频自适应光斑半径：默认按 w = min(w_scale * w_min, w_max)（w_scale ≈ 1.25）选取，
+     使光斑宽度随频率按 f^(-1/2) 收缩，避免高频下旁轴四次相位误差 k*d_f*gamma^4/8 放大
+     （若显式传入 w_scale=None，则回退至按 w_rel 在 [w_min, w_max] 线性插值）
    - 束腰共焦参数（式 15 小根）：b = (k*w^2/4) - sqrt((k*w^2/4)^2 - d_f^2)
-   - 波束间角间距（式 13）：Delta_theta = sqrt(8 * ln(4) / (3 * k * b))
-     （若指定了更高束数下限 n_beams_min，则按论文 p.885 说明保持 b 不变而缩小 Delta_theta）
+   - 波束间角间距（式 13 + 固定过采样）：Delta_theta = dtheta_factor * sqrt(8 * ln(4) / (3 * k * b))
+     按论文 p.885 说明保持 b 不变而对式 (13) 施加与频率无关的角间距过采样（默认 dtheta_factor=0.78），
+     避免高频下仅靠固定 n_beams_min 失效而产生口径六边形波纹与虚假旁瓣
 3. 球面角空间 (theta_x, theta_y) 的等角距六边形格点排布（式 (5)-(12)，图 4）
 4. 远场方向图点匹配 / 最小二乘求解展开系数 C_{1m}（式 (2)-(4)），
    各波束的发射极化 e_m^H 严格按式 (4) 取馈源在该波束轴向 r_f = z_fm 处的真实磁场极化矢量，
@@ -122,7 +126,7 @@ def rotate_to_global(dirs_local: np.ndarray, zf_hat: np.ndarray) -> np.ndarray:
 
 
 def illumination_footprint(feed, reflector, frac: float = 0.99,
-                          n_r: int = 161, n_ph: int = 96) -> dict:
+                           n_r: int = 161, n_ph: int = 96) -> dict:
     """统计馈源在反射面上的照射脚印（功率加权）"""
     F = float(reflector.F)
     W = reflector.focus()
@@ -188,8 +192,18 @@ def decompose_feed_farfield(
     n_beams_min: int | None = 55,
     reg: float = 1e-8,
     oversample: float = 2.0,
+    w_scale: float | None = 1.25,
+    dtheta_factor: float = 0.78,
 ) -> FarFieldDecompositionResult:
-    """执行 Chou et al. (2001) 第 II 节的馈源远场高斯波束展开"""
+    """执行 Chou et al. (2001) 第 II 节的馈源远场高斯波束展开。
+
+    参数说明（新增两项高频精度改进，完全兼容原有调用接口）：
+        w_scale: 相对式 (19) 下界 w_min = sqrt(4*d_f/k) 的缩放倍数（默认 1.25），
+            即 w = min(w_scale * w_min, w_max)，使光斑随频率按 f^(-1/2) 自动收窄，
+            抑制高频旁轴四次相位误差；传入 None 时回退为按 w_rel 在 [w_min, w_max] 线性插值。
+        dtheta_factor: 对式 (13) 基准角间距的固定过采样因子（默认 0.78，范围 (0, 1]），
+            保持 b 不变而加密六边形格点，消除高频下口径周期照度波纹与虚假旁瓣。
+    """
     k = float(feed.k)
     W = reflector.focus()
     O_c = reflector.center()
@@ -204,7 +218,10 @@ def decompose_feed_farfield(
     w_max = float(reflector.D / 4.0)
     eq19_ok = (w_min <= w_max)
     if eq19_ok:
-        w = w_min + float(np.clip(w_rel, 0.0, 1.0)) * (w_max - w_min)
+        if w_scale is not None:
+            w = float(np.clip(float(w_scale) * w_min, w_min * 1.001, w_max))
+        else:
+            w = w_min + float(np.clip(w_rel, 0.0, 1.0)) * (w_max - w_min)
     else:
         w = w_min * 1.001
 
@@ -214,12 +231,12 @@ def decompose_feed_farfield(
     w0 = float(np.sqrt(2.0 * b / k))
 
     dtheta_13 = float(np.sqrt(8.0 * np.log(4.0) / (3.0 * k * b)))
-    dtheta = dtheta_13
+    dtheta = dtheta_13 * float(np.clip(dtheta_factor, 0.2, 1.0))
     dirs_loc = hex_directions_chou2001(theta_max, dtheta)
 
     if n_beams_min is not None and len(dirs_loc) < int(n_beams_min):
         ratio = np.sqrt(len(dirs_loc) / float(n_beams_min))
-        dtheta = dtheta_13 * max(ratio * 0.95, 0.2)
+        dtheta = dtheta * max(ratio * 0.95, 0.2)
         dirs_loc = hex_directions_chou2001(theta_max, dtheta)
 
     dirs_glob = rotate_to_global(dirs_loc, zf_hat)
@@ -228,7 +245,7 @@ def decompose_feed_farfield(
     test_loc = hex_directions_chou2001(theta_max, dtheta / max(float(oversample), 1.0))
     S_test = rotate_to_global(test_loc, zf_hat)
     cos_gamma = np.clip(S_test @ dirs_glob.T, -1.0, 1.0)
-    Psi_mat = np.exp(-0.5 * k * b * (1.0 - cos_gamma ** 2)) * 0.5 * (1.0 + cos_gamma)
+    Psi_mat = np.exp(-0.5 * k * b * (1.0 - cos_gamma ** 2))
 
     theta_test = np.arccos(np.clip(S_test @ zf_hat, -1.0, 1.0))
     F_target = feed_far_amplitude(feed, theta_test)

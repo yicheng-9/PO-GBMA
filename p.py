@@ -75,6 +75,8 @@ def plot_cut_files(file_list, labels=None, title="方向图对比", linestyles=N
     :param save_path: 保存图片路径（如 'figure.png'），None 则不保存
     :param show: 是否显示图形
     """
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import MultipleLocator
     if isinstance(file_list, str):
         file_list = [file_list]
     n = len(file_list)
@@ -136,6 +138,12 @@ def plot_cut_files(file_list, labels=None, title="方向图对比", linestyles=N
         print(f"图片已保存至 {save_path}")
 
     if show:
+        
+
+        ax = plt.gca()
+        # ax.xaxis.set_major_locator(MultipleLocator(5))   # 主刻度间隔 5
+        ax.xaxis.set_minor_locator(MultipleLocator(0.5))   # 次刻度间隔 1
+        ax.grid(True, axis='x', which='minor', linestyle=':', alpha=0.5) 
         plt.show()
 
 # >>> 要画哪些曲线、各自的 dB 加减，全部在下面的 CURVES 表里改 <<<
@@ -176,9 +184,9 @@ if __name__ == "__main__":
 
         # ('FPO_CO_phi45.cut',     True, 'fpo主极化 (φ=45°)',             0.0,   '-.'),
         # # ('FPO_CO_phi90.cut',             True, '主90',                0.0,   '-'),
-        ('FPO_CX_phi0.cut',      True, 'fpo交叉极化 (φ=0°)',   0.0,   '-.'),
+        # ('FPO_CX_phi0.cut',      True, 'fpo交叉极化 (φ=0°)',   0.0,   '-.'),
 
-        ('FPO_CX_phi45.cut',     True,  'fpo交叉极化 (φ=45°)',           0.0,   '--'),
+        # ('FPO_CX_phi45.cut',     True,  'fpo交叉极化 (φ=45°)',           0.0,   '--'),
         # ('FPO_CX_phi90.cut',             True, 'fpo交叉90',                0.0,   ':'),
 
 
@@ -199,12 +207,13 @@ if __name__ == "__main__":
 
         # ('FPO_GBMA_CO_phi45.cut',     True, 'gbma主极化 (φ=45°)',             0.0,   '-.'),
         # ('FPO_GBMA_CO_phi90.cut',             True, 'gbma主90',                0.0,   '-'),
-        ('FPO_GBMA_CX_phi0.cut',      True, 'gbma交叉极化 (φ=0°)',   0.0,   '-.'),
-        ('FPO_GBMA_CX_phi45.cut',     True,  'gbma交叉极化 (φ=45°)',           0.0,   '--'),
+        # ('FPO_GBMA_CX_phi0.cut',      True, 'gbma交叉极化 (φ=0°)',   0.0,   '-.'),
+        # ('FPO_GBMA_CX_phi45.cut',     True,  'gbma交叉极化 (φ=45°)',           0.0,   '--'),
         # ('FPO_GBMA_CX_phi90.cut',             True, 'gbma交叉90',                0.0,   ':'),
 
         # AP
-        ('AP_CO_phi0.cut',      True,  '主极化 (φ=0°)',              0.0,   '-'),
+        # ('AP_CO_phi0.cut',      True,  '主极化 (φ=0°)',              0.0,   '-'),
+        
 
         # ('AP_CO_phi45.cut',     True, '主极化 (φ=45°)',             0.0,   '-.'),
         # # ('AP_CO_phi90.cut',             True, '主90',                0.0,   '-'),
@@ -212,6 +221,13 @@ if __name__ == "__main__":
 
         ('AP_CX_phi45.cut',     True,  '交叉极化 (φ=45°)',           0.0,   '-'),
         # ('AP_CX_phi90.cut',             True, '交叉90',                0.0,   ':'),
+
+        # ('grasp.cut',      True,  'grasp(φ=0°)',              0.0,   '-'),
+
+        #双反射
+         ('Dual_FPO_CO_phi0.cut',      True, '双反fpo',   0.0,   '-.'),
+          ('Dual_FPO_GBMA_CO_phi0.cut',      True, '双反gbma (φ=0°)',   0.0,   '-.'),
+#
 
     ]
 
@@ -249,7 +265,9 @@ if __name__ == "__main__":
         db_shifts=shifts,
         colors=colors,
         title=TITLE,
-        xlim=XLIM,
+        # xlim=XLIM,
+        xlim=(0,30),
+
         ylim=YLIM,
         # ylim=(-30,45),
 

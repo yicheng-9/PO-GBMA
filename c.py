@@ -44,7 +44,7 @@ class AntennaConfig:
     freq: float = 12e9                        # 工作频率 (Hz)
     D: float = 1.0                            # 抛物面口径直径 (m)
     F: float = 0.6                            # 焦距 (m)
-    offset_x: float = 0.5                     # 口径中心 x 偏置 (m)，0 为正馈
+    offset_x: float = 0.0                # 口径中心 x 偏置 (m)，0 为正馈
     offset_y: float = 0.0                     # 口径中心 y 偏置 (m)
     edge_angle_deg: float = 45.0              # 馈源边缘照射角 α (°)
     edge_taper_db: float = -12.0              # 馈源边缘锥削电平 (dB, 负值)
@@ -54,7 +54,7 @@ class AntennaConfig:
     pol_type: str = 'ludwig3'                 # 'ludwig3' | 'thetaphi' | 'circular'
 
     # ---- 扫描与输出切面 ----
-    theta_scan_deg: tuple = (0.0, 40.0, 361)  # (起始°, 终止°, 点数)
+    theta_scan_deg: tuple = (0.0, 60.0, 361)  # (起始°, 终止°, 点数)
     phi_list: tuple = (0.0, 45.0, 90.0)       # 输出切面 φ (°)
     save_cut: bool = True                     # 是否保存 .cut 文件
 
@@ -273,12 +273,12 @@ def run_analysis(cfg: AntennaConfig):
 
 if __name__ == "__main__":
     config = AntennaConfig(
-        # run_po=False,
-        run_fpo=True,
+        run_po=False,
+        # run_fpo=False,
         run_gbma=False,
-        run_fpo_gbma=True,
+        # run_fpo_gbma=False,
         run_aperture=False,
-        freq=12e9,
+        freq=50e9,
         D=1.0,
         F=0.6,
         offset_x=0.0,
@@ -287,7 +287,7 @@ if __name__ == "__main__":
         edge_taper_db=-12.0,
         feed_pol_deg=0.0,
         pol_type='ludwig3',
-        theta_scan_deg=(0.0, 20.0, 181),
+        theta_scan_deg=(0.0, 45.0, 1801),
         phi_list=(0.0, 45.0, 90.0),
         quad_order=7,
         po_max_step_lam=0.5,
