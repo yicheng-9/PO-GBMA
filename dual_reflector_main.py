@@ -71,6 +71,7 @@ class DualReflectorConfig:
     save_cut: bool = True                     # 是否保存 .cut 文件
 
     # ---- 副面与主面自适应网格（0 = 按 GRASP §4.2.1.3.1 式 4.108-4.109 自动确定）----
+    po_safety_margin: float = 1.0        # 双反自动网格安全余量倍数（压低远旁瓣求积本底）
     sub_po1: int = 0                          # 副面径向总求积点数（0=自动）
     sub_po2: int = 0                          # 副面外缘方位点数（0=自动）
     sub_gl_order: int = 3                     # 副面径向每区间 GL 阶数
@@ -78,7 +79,7 @@ class DualReflectorConfig:
     sub_to_main_k_rho: int = 0               # 副面->主面极坐标径向 Chebyshev 粗节点数
     sub_to_main_k_phi: int = 0               # 副面->主面极坐标环向周期粗节点数
 
-    main_po1: int = 240                       # 主面径向总求积点数（双反需解析副面绕射径向波纹）
+    main_po1: int = 0                         # 主面径向总求积点数（0=按远场公式+副面绕射波纹公式自动确定）
     main_po2: int = 0                         # 主面外缘方位点数（0=自动）
     main_gl_order: int = 3                    # 主面径向每区间 GL 阶数
     main_fpo_n_sub: int = 8                   # 主面远场 FPO 子域划分
@@ -176,7 +177,7 @@ def generate_hyperboloid_quadrature(a_h: float, b_h: float, z0: float, rho_max: 
 
     x_list, y_list, wp_list = [], [], []
     for rq, wr_area in zip(r_nodes, w_area_r):
-        na_r = max(16, int(np.ceil((na_max * (rq / rho_max)) / 8.0)) * 8)
+        na_r = min(na_max, max(16, int(np.ceil((na_max * (rq / rho_max) + 16.0) / 8.0)) * 8))
         dphi = 2.0 * np.pi / na_r
         phi = (np.arange(na_r, dtype=float) + 0.5) * dphi
         x_list.append(rq * np.cos(phi))
@@ -334,8 +335,9 @@ def run_dual_analysis(cfg: DualReflectorConfig):
     # 1. Task 1: 按 GRASP 式 (4.108)-(4.109) 自适应离散副面（θ_0 = θ_m）并计算副面电流与 Spillover
     t0 = time.perf_counter()
     auto_sub_po1, auto_sub_po2 = grasp_po_grid_sizes(geom['D_sub'], cfg.lam, geom['theta_m_deg'])
-    sub_po1 = cfg.sub_po1 if cfg.sub_po1 > 0 else auto_sub_po1
-    sub_po2 = cfg.sub_po2 if cfg.sub_po2 > 0 else auto_sub_po2
+    mrg = max(1.0, float(cfg.po_safety_margin))
+    sub_po1 = cfg.sub_po1 if cfg.sub_po1 > 0 else int(np.ceil(mrg * auto_sub_po1))
+    sub_po2 = cfg.sub_po2 if cfg.sub_po2 > 0 else int(np.ceil(mrg * auto_sub_po2))
 
     pos_sub, norm_sub, w_sub, sub_nr_eff, sub_na_eff = generate_hyperboloid_quadrature(
         geom['a_h'], geom['b_h'], geom['z0_hyp'], geom['rho_sub_max'],
@@ -362,9 +364,11 @@ def run_dual_analysis(cfg: DualReflectorConfig):
     if cfg.run_fpo:
         t0 = time.perf_counter()
         auto_m_po1, auto_m_po2 = grasp_po_grid_sizes(geom['D_main'], cfg.lam, theta_max_scan)
-        m_po1 = cfg.main_po1 if cfg.main_po1 > 0 else max(auto_m_po1, 180)
-        # 方位向至少取 max(auto_m_po2, sub_po2)，与 GRASP 主面 PO2=115 对齐
-        m_po2 = cfg.main_po2 if cfg.main_po2 > 0 else max(auto_m_po2, sub_po2)
+        # 双反主面径向需同时解析远场扫描角与副面边缘绕射波纹
+        sub_ripple_po1 = int(round(7.5 * (geom['D_sub'] / cfg.lam) * np.sin(np.deg2rad(geom['theta_m_deg']))))
+        m_po1 = cfg.main_po1 if cfg.main_po1 > 0 else int(np.ceil(mrg * auto_m_po1 + sub_ripple_po1))
+        # 方位向留足安全余量，避免 -70 dB 以下远旁瓣出现环向混叠
+        m_po2 = cfg.main_po2 if cfg.main_po2 > 0 else max(int(np.ceil(mrg * auto_m_po2)), sub_po2)
         pos_main, norm_main, w_main, m_po1_eff = generate_parabolic_quadrature(
             geom['F_main'], geom['D_main'],
             N_radial=m_po1, N_azimuth=m_po2,
@@ -528,7 +532,7 @@ if __name__ == "__main__":
         edge_taper_db=-12.0,
         feed_pol_deg=0.0,
         pol_type='ludwig3',
-        theta_scan_deg=(-5.0, 5.0, 1001),
+        theta_scan_deg=(-5.0, 5.0, 601),
         phi_list=(0.0,),
         save_cut=True,
         calc_spillover=True,

@@ -133,7 +133,7 @@ def generate_parabolic_quadrature(F: float, D: float, N_radial: int, N_azimuth: 
 
         x_list, y_list, w_polar_list = [], [], []
         for rq, wr_area in zip(r_nodes, w_area_r):
-            na_ring = max(16, int(np.ceil((na_max * (rq / a)) / 8.0)) * 8)
+            na_ring = min(na_max, max(16, int(np.ceil((na_max * (rq / a) + 16.0) / 8.0)) * 8))
             dphi = 2.0 * np.pi / na_ring
             phi = (np.arange(na_ring, dtype=float) + 0.5) * dphi
             x_list.append(offset_x + rq * np.cos(phi))
