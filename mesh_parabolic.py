@@ -62,9 +62,8 @@ def po_mesh_sizes(D: float, lam: float, theta_max_deg: float = 40.0,
     mode = mesh_mode.strip().lower()
     if max_step_lam and max_step_lam > 0:
         if mode == 'polar_ring':
-            # polar_ring 每个径向区间内含 gl_order 个 Gauss-Legendre 节点，故有效步长为 Δr / gl_order
-            eff_r_lam = max_step_lam * max(1, int(gl_order))
-            nr = max(nr // max(1, int(gl_order)), int(np.ceil((0.5 * D / lam) / eff_r_lam)))
+            # polar_ring 采用全局面积型 Gauss-Legendre（径向直接对应 GRASP po1）
+            nr = max(nr, int(np.ceil((0.5 * D / lam) / max_step_lam)))
             na = max(na, int(np.ceil((np.pi * D / lam) / max_step_lam)))
         elif mode == 'adaptive_tri':
             # 7 点 Dunavant 求积在每个三角形每维提供约 sqrt(7) ≈ 2.65 倍内部节点加密
@@ -123,37 +122,30 @@ def generate_parabolic_quadrature(F: float, D: float, N_radial: int, N_azimuth: 
     a = 0.5 * D
 
     if mode == 'polar_ring':
-        n_panels = max(1, int(N_radial))
-        gl_order = max(1, int(gl_order))
-        r_edges = np.linspace(0.0, a, n_panels + 1)
-        u_gl, w_gl = np.polynomial.legendre.leggauss(gl_order)
-        na_max = max(16, int(np.ceil(N_azimuth / 4.0)) * 4)
+        # GRASP 风格：面积变量 u = (rho / a)^2 ∈ [0, 1] 上的全局高阶 Gauss-Legendre 求积
+        # 既消除复合面板周期栅瓣，又在外缘 rho -> a 处自然加密；环向保留 8 倍数半步长镜像对称
+        po1 = max(2, int(N_radial))
+        t_gl, w_gl = np.polynomial.legendre.leggauss(po1)
+        u_nodes = 0.5 * (t_gl + 1.0)                 # ∈ (0, 1)
+        r_nodes = a * np.sqrt(u_nodes)               # rho = a * sqrt(u)
+        w_area_r = 0.25 * (a * a) * w_gl             # rho d(rho) = 0.5 * a^2 du = 0.25 * a^2 w_gl
+        na_max = max(16, int(np.ceil(N_azimuth / 8.0)) * 8)
 
         x_list, y_list, w_polar_list = [], [], []
-        n_rings = 0
-        for i in range(n_panels):
-            r0, r1 = r_edges[i], r_edges[i + 1]
-            dr_half = 0.5 * (r1 - r0)
-            r_mid = 0.5 * (r0 + r1)
-            for q in range(gl_order):
-                rq = r_mid + dr_half * u_gl[q]
-                wr = dr_half * w_gl[q]
-                # 按当前环半径与外缘半径之比自适应缩放环向点数，且保持 8 的倍数以严格满足对称性
-                na_ring = max(16, int(np.ceil((na_max * (rq / a)) / 8.0)) * 8)
-                dphi = 2.0 * np.pi / na_ring
-                # 采用半步长偏移 (j + 0.5)*dphi，使节点关于 x 轴、y 轴及 ±45° 轴严格镜像对称
-                phi = (np.arange(na_ring, dtype=float) + 0.5) * dphi
-                x_list.append(offset_x + rq * np.cos(phi))
-                y_list.append(offset_y + rq * np.sin(phi))
-                w_polar_list.append( np.full(na_ring, wr * rq * dphi, dtype=float) )
-                n_rings += 1
+        for rq, wr_area in zip(r_nodes, w_area_r):
+            na_ring = max(16, int(np.ceil((na_max * (rq / a)) / 8.0)) * 8)
+            dphi = 2.0 * np.pi / na_ring
+            phi = (np.arange(na_ring, dtype=float) + 0.5) * dphi
+            x_list.append(offset_x + rq * np.cos(phi))
+            y_list.append(offset_y + rq * np.sin(phi))
+            w_polar_list.append(np.full(na_ring, wr_area * dphi, dtype=float))
 
         x_q = np.concatenate(x_list)
         y_q = np.concatenate(y_list)
         w_polar = np.concatenate(w_polar_list)
         positions, normals, jac = _paraboloid_surface_frame(x_q, y_q, F)
         weights = w_polar * jac
-        return positions, normals, weights, n_rings
+        return positions, normals, weights, po1
 
     elif mode == 'adaptive_tri':
         n_rings = max(2, int(N_radial) - 1)

@@ -172,8 +172,8 @@ if __name__ == "__main__":
        
         #双反射
          ('Dual_FPO_CO_phi0.cut',      True, '双反fpo',   0.0,   '-.'),
-          ('Dual_FPO_GBMA_CO_phi0.cut',      True, '双反gbma (φ=0°)',   0.0,   '-.'),
-          ('dual_grasp.cut',      True, 'grasp(φ=0°)',   0.0,   '-.'),
+          ('Dual_full_GBMA_CO_phi0.cut',      True, '双反gbma (φ=0°)',   0.0,   '-.'),
+          ('dual_grasp1.cut',      True, 'grasp(φ=0°)',   0.0,   '-.'),
 
 #
 
@@ -213,8 +213,8 @@ if __name__ == "__main__":
         db_shifts=shifts,
         colors=colors,
         title=TITLE,
-        xlim=XLIM,
-        # xlim=(0,30),
+        # xlim=XLIM,
+        # xlim=(-2,2),
 
         ylim=YLIM,
         # ylim=(-30,45),

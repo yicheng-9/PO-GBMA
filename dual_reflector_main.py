@@ -2,23 +2,22 @@
 dual_reflector_main.py
 ======================
 轴对称卡塞格伦（Cassegrain）双反射面天线远场求解主入口（风格与 c.py 保持一致）。
-支持两种快速算法并输出 GRASP .cut 文件：
-    1. FPO 级联       ：馈源 -> 副双曲面 -> 主抛物面（2D 近场 FPO 相位剥离插值）-> 主面远场 FPO
-    2. FPO-GBMA 级联  ：馈源 -> 副双曲面近场散射 -> 以主焦点 F1 为虚源相心的复高斯波束展开
-                       -> 主抛物面 BatchChouPathakSolver + Chebyshev 角度插值（FPO-GBMA）
+第一步优化（方向 1 + 2）已集成：
+    1. 按 TICRA GRASP §4.2.1.3.1 式 (4.108)-(4.109) 自适应确定副面与主面极坐标求积网格；
+    2. 按 GRASP §4.2.1.2 式 (4.99)-(4.100) 补齐近场完整核（含 1/(jkR) 项），并支持按
+       §4.2.1.4 式 (4.115)-(4.118) 统计副面与主面溢出损耗（Spillover, dB）；
+    3. 副面 -> 主面级联升级为「极坐标 2D 近场 FPO」（径向 Chebyshev + 环向周期三角插值），
+       消除正方形粗网格四角 21.5% 无效点并大幅压缩粗节点与总耗时。
 
 依赖工程模块（同目录或 PYTHONPATH 下）：
     - ticra_field.py     (C0, project_polarization, safe_db, save_cut_file)
     - feed_csp.py        (ComplexGaussianFeed, verify_feed_physics)
     - mesh_parabolic.py  (generate_parabolic_quadrature)
-    - fpo_solver.py      (build_fpo_subdomains, compute_fpo_far_field, _chebyshev_barycentric_matrix)
-    - fpo_nearfield.py   (compute_po_near_field, _subdomain_nf_envelope)
+    - fpo_solver.py      (build_fpo_subdomains, compute_fpo_far_field)
+    - fpo_nearfield.py   (compute_po_near_field, compute_fpo_near_field_polar, compute_spillover)
     - gb_farfield.py     (hex_directions_chou2001, rotate_to_global, feed_far_polarization)
     - gb_single.py       (LocalSurfaceModel, GaussianBeam)
     - gbma.py            (ParabolicReflector, GBBeamEntry, BatchChouPathakSolver, compute_fpo_gbma_far_field)
-
-运行方式：
-    python dual_reflector_main.py
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -28,12 +27,12 @@ import numpy as np
 from ticra_field import C0, project_polarization, safe_db, save_cut_file
 from feed_csp import ComplexGaussianFeed, verify_feed_physics
 from mesh_parabolic import generate_parabolic_quadrature
-from fpo_solver import (
-    build_fpo_subdomains,
-    compute_fpo_far_field,
-    _chebyshev_barycentric_matrix,
+from fpo_solver import build_fpo_subdomains, compute_fpo_far_field
+from fpo_nearfield import (
+    compute_po_near_field,
+    compute_fpo_near_field_polar,
+    compute_spillover,
 )
-from fpo_nearfield import compute_po_near_field, _subdomain_nf_envelope
 import gb_farfield as gff
 import gb_single as gs
 from gbma import (
@@ -42,13 +41,19 @@ from gbma import (
     BatchChouPathakSolver,
     compute_fpo_gbma_far_field,
 )
+from gbma_dual import (
+    HyperboloidReflector,
+    SubreflectorGBMA,
+    DualStageGBMAExpansion,
+)
 
 
 @dataclass
 class DualReflectorConfig:
     # ---- 算法开关 ----
-    run_fpo: bool = True                      # 两级 FPO 级联（近场 2D FPO + 远场 FPO）
-    run_fpo_gbma: bool = True                 # 副面散射虚源复 GB 展开 + 主面 FPO-GBMA
+    run_fpo: bool = True                      # 两级极坐标 FPO 级联（方向 1+2）
+    run_fpo_gbma: bool = True                 # 混合模式（副面近场 FPO + 主面 FPO-GBMA）
+    run_full_gbma: bool = True                # 双级全 GBMA（副面近场 GBMA -> 主面 FPO-GBMA，方向 3B+4）
 
     # ---- 双反射面几何与电参数（默认对应 TICRA Reflector Wizard 截图配置）----
     freq: float = 15.0e9                      # 工作频率 (Hz)
@@ -61,33 +66,40 @@ class DualReflectorConfig:
     pol_type: str = 'ludwig3'                 # 'ludwig3' | 'thetaphi' | 'circular'
 
     # ---- 远场扫描与输出切面 ----
-    theta_scan_deg: tuple = (-5.0, 5.0, 1001) # (起始°, 终止°, 点数)
+    theta_scan_deg: tuple = (-2.0, 2.0, 401)  # (起始°, 终止°, 点数)
     phi_list: tuple = (0.0,)                  # 输出切面 φ (°)
     save_cut: bool = True                     # 是否保存 .cut 文件
 
-    # ---- 副面与主面数值离散设置（FPO 级联）----
-    sub_n_panels: int = 28                    # 副面径向 Gauss-Legendre 区间数
-    sub_gl_order: int = 3                     # 副面每区间 GL 阶数
-    sub_na_max: int = 288                     # 副面外缘环向点数
+    # ---- 副面与主面自适应网格（0 = 按 GRASP §4.2.1.3.1 式 4.108-4.109 自动确定）----
+    sub_po1: int = 0                          # 副面径向总求积点数（0=自动）
+    sub_po2: int = 0                          # 副面外缘方位点数（0=自动）
+    sub_gl_order: int = 3                     # 副面径向每区间 GL 阶数
     sub_fpo_n_sub: int = 8                    # 副面 FPO 子域划分 (n_sub × n_sub)
-    sub_to_main_k2d: int = 34                 # 副面->主面 2D Chebyshev 粗网格点数
+    sub_to_main_k_rho: int = 0               # 副面->主面极坐标径向 Chebyshev 粗节点数
+    sub_to_main_k_phi: int = 0               # 副面->主面极坐标环向周期粗节点数
 
-    main_n_radial: int = 80                   # 主面径向 GL 区间数
-    main_n_azimuth: int = 256                 # 主面外缘环向点数
+    main_po1: int = 240                       # 主面径向总求积点数（双反需解析副面绕射径向波纹）
+    main_po2: int = 0                         # 主面外缘方位点数（0=自动）
+    main_gl_order: int = 3                    # 主面径向每区间 GL 阶数
     main_fpo_n_sub: int = 8                   # 主面远场 FPO 子域划分
     fpo_oversample: float = 2.5               # 远场 FPO 过采样倍数
     use_neumaier: bool = True
 
-    # ---- 主面 FPO-GBMA 虚源复高斯波束展开设置 ----
-    gbma_w_scale: float = 1.25                # 光斑半径相对 w_min 倍数（高频自适应）
-    gbma_dtheta_factor: float = 0.78          # 式 (13) 角间距过采样因子
-    gbma_cone_margin: float = 1.15            # 覆盖主面圆锥半张角余量
-    gbma_n_beams_min: int = 75                # 最少波束数下限
-    gbma_reg: float = 1e-8                    # 最小二乘正则化系数
-    fpo_gbma_cheb_nodes: int = 40             # FPO-GBMA 远场切面 Chebyshev 粗节点数
-
-    # ---- 自检开关 ----
+    # ---- Spillover 与自检开关 ----
+    calc_spillover: bool = True               # 按 GRASP 式 (4.115)-(4.118) 统计副面/主面溢出损耗
+    verify_sub_to_main: bool = True           # 抽样校验极坐标近场 FPO 相对直接近场 PO 的精度
     run_self_check: bool = False
+
+    # ---- 主面 FPO-GBMA 参数 ----
+    sub_gbma_w_spot_lam: float = 4.0         # 副面局域窄光斑半宽 (λ)
+    gbma_w_scale: float = 1.25                # 方向 4：主面光斑缩放倍数（压缩 500λ 波束数）
+    gbma_dtheta_factor: float = 0.80
+    gbma_cone_margin: float = 1.15
+    gbma_n_beams_min: int = 75
+    gbma_reg: float = 1e-8
+    fpo_gbma_cheb_nodes: int = 32
+    full_gbma_interp_k_rho: int = 56          # 副面->主面极坐标径向插值节点（解析副面绕射波纹）
+    full_gbma_interp_k_phi: int = 12          # 副面->主面极坐标环向插值节点（偏馈时建议 24-32）
 
     @property
     def lam(self) -> float:
@@ -96,6 +108,14 @@ class DualReflectorConfig:
     @property
     def k(self) -> float:
         return 2.0 * np.pi * self.freq / C0
+
+
+def grasp_po_grid_sizes(D: float, lam: float, theta_max_deg: float) -> tuple[int, int]:
+    """GRASP §4.2.1.3.1 式 (4.108)-(4.109): 圆形口径聚焦反射面 PO 网格 (po1, po2)。"""
+    z = 1.09 * np.pi * (D / lam) * np.sin(np.deg2rad(theta_max_deg)) + 10.0
+    po1 = max(12, int(round(z / 2.4)))
+    po2 = max(24, int(round(z)))
+    return po1, po2
 
 
 def build_cassegrain_geometry(cfg: DualReflectorConfig) -> dict:
@@ -145,23 +165,23 @@ def build_cassegrain_geometry(cfg: DualReflectorConfig) -> dict:
 
 
 def generate_hyperboloid_quadrature(a_h: float, b_h: float, z0: float, rho_max: float,
-                                    n_panels: int = 28, gl_order: int = 3, na_max: int = 288):
-    """生成副双曲面 z = z0 + a_h*sqrt(1 + rho^2/b_h^2) 的极坐标高斯求积点与指向馈源(-z)法向量。"""
-    r_edges = np.linspace(0.0, rho_max, n_panels + 1)
-    u_gl, w_gl = np.polynomial.legendre.leggauss(gl_order)
+                                    po1: int, po2: int, gl_order: int = 3):
+    """生成副双曲面 z = z0 + a_h*sqrt(1 + rho^2/b_h^2) 的 GRASP 面积型全局 Gauss-Legendre 极坐标求积。"""
+    po1 = max(2, int(po1))
+    na_max = max(16, int(np.ceil(po2 / 8.0)) * 8)
+    t_gl, w_gl = np.polynomial.legendre.leggauss(po1)
+    u_nodes = 0.5 * (t_gl + 1.0)
+    r_nodes = rho_max * np.sqrt(u_nodes)
+    w_area_r = 0.25 * (rho_max * rho_max) * w_gl
+
     x_list, y_list, wp_list = [], [], []
-    for i in range(n_panels):
-        r0, r1 = r_edges[i], r_edges[i + 1]
-        rm, dr = 0.5 * (r0 + r1), 0.5 * (r1 - r0)
-        for q in range(gl_order):
-            rq = rm + dr * u_gl[q]
-            wr = dr * w_gl[q]
-            na_r = max(16, int(np.ceil((na_max * (rq / rho_max)) / 8.0)) * 8)
-            dphi = 2.0 * np.pi / na_r
-            phi = (np.arange(na_r) + 0.5) * dphi
-            x_list.append(rq * np.cos(phi))
-            y_list.append(rq * np.sin(phi))
-            wp_list.append(np.full(na_r, wr * rq * dphi))
+    for rq, wr_area in zip(r_nodes, w_area_r):
+        na_r = max(16, int(np.ceil((na_max * (rq / rho_max)) / 8.0)) * 8)
+        dphi = 2.0 * np.pi / na_r
+        phi = (np.arange(na_r, dtype=float) + 0.5) * dphi
+        x_list.append(rq * np.cos(phi))
+        y_list.append(rq * np.sin(phi))
+        wp_list.append(np.full(na_r, wr_area * dphi))
 
     x = np.concatenate(x_list)
     y = np.concatenate(y_list)
@@ -171,51 +191,25 @@ def generate_hyperboloid_quadrature(a_h: float, b_h: float, z0: float, rho_max: 
     dz_dx = (a_h / (b_h * b_h)) * x / sq
     dz_dy = (a_h / (b_h * b_h)) * y / sq
     jac = np.sqrt(1.0 + dz_dx ** 2 + dz_dy ** 2)
-    # 指向馈源侧 (-z 半空间) 的单位法向量
     normals = np.stack([dz_dx / jac, dz_dy / jac, -1.0 / jac], axis=-1)
     positions = np.stack([x, y, z], axis=-1)
-    return positions, normals, wp * jac
-
-
-def compute_sub_to_main_fpo(fpo_sub: dict, pos_main: np.ndarray,
-                            D_main: float, F_main: float, k: float, k2d: int):
-    """用 2D 近场 FPO 将副面散射磁场 H_scat_sub 映射到主面全部积分点。"""
-    a_main = 0.5 * D_main
-    xc, _ = _chebyshev_barycentric_matrix(np.array([0.0]), -a_main, a_main, k2d)
-    Xc, Yc = np.meshgrid(xc, xc, indexing='ij')
-    Zc = (Xc ** 2 + Yc ** 2) / (4.0 * F_main)
-    obs_coarse = np.stack([Xc.ravel(), Yc.ravel(), Zc.ravel()], axis=-1)
-
-    _, Wx = _chebyshev_barycentric_matrix(pos_main[:, 0], -a_main, a_main, k2d)
-    _, Wy = _chebyshev_barycentric_matrix(pos_main[:, 1], -a_main, a_main, k2d)
-
-    H_inc_main = np.zeros((pos_main.shape[0], 3), dtype=np.complex128)
-    for sub in fpo_sub['subdomains']:
-        _, H_env_c = _subdomain_nf_envelope(sub, obs_coarse, k, return_H=True)
-        H_c2 = H_env_c.reshape(k2d, k2d, 3)
-        H_env_f = np.einsum('mb,mbc->mc', Wy, np.einsum('ma,abc->mbc', Wx, H_c2))
-        R_m = np.linalg.norm(pos_main - sub['r_m'][None, :], axis=-1)
-        H_inc_main += H_env_f * (np.exp(-1j * k * R_m) / R_m)[:, None]
-
-    H_inc_main *= (-1j * k / (4.0 * np.pi))
-    return H_inc_main
+    return positions, normals, wp * jac, po1, na_max
 
 
 class VirtualFeedGBExpansion:
     """以主焦点 F1 为虚源相心，对副面散射场做复高斯波束展开并装配主面 BatchChouPathakSolver。"""
 
-    def __init__(self, cfg: DualReflectorConfig, geom: dict,
-                 pos_sub, norm_sub, w_sub, H_inc_sub, feed: ComplexGaussianFeed):
+    def __init__(self, cfg: DualReflectorConfig, geom: dict, fpo_sub: dict,
+                 feed: ComplexGaussianFeed):
         self.k = cfg.k
         self.refl = ParabolicReflector(geom['F_main'], geom['D_main'], 0.0, 0.0)
-        W = self.refl.focus()                 # 虚焦点 F1 = (0, 0, F_main)
-        zf_hat = np.array([0.0, 0.0, -1.0])   # 从 F1 指向主面顶点
+        W = self.refl.focus()
+        zf_hat = np.array([0.0, 0.0, -1.0])
         df = geom['F_main']
 
         theta_rim = self.refl.theta_extent(W, zf_hat)
         theta_max = float(theta_rim * cfg.gbma_cone_margin)
 
-        # 高频自适应光斑半径 w 与共焦参数 b
         w_min = float(np.sqrt(4.0 * df / self.k))
         w_max = float(self.refl.D / 4.0)
         w = float(np.clip(cfg.gbma_w_scale * w_min, w_min * 1.001, w_max))
@@ -233,7 +227,6 @@ class VirtualFeedGBExpansion:
             dirs_loc = gff.hex_directions_chou2001(theta_max, dtheta)
         dirs_glob = gff.rotate_to_global(dirs_loc, zf_hat)
 
-        # 在过采样测试方向（位于主抛物面曲面上）直接用副面 PO 评估精确复散射磁场
         test_loc = gff.hex_directions_chou2001(theta_max, dtheta / 2.0)
         S_test = gff.rotate_to_global(test_loc, zf_hat)
         pts_test, r_test, valid_test = [], [], []
@@ -247,15 +240,19 @@ class VirtualFeedGBExpansion:
         r_test = np.asarray(r_test, dtype=float)
         S_test = S_test[valid_test]
 
-        _, H_sub_on_test = compute_po_near_field(
-            pos_sub, norm_sub, w_sub, H_inc_sub, self.k, pts_test, return_H=True
+        # 使用极坐标近场 FPO 批量求测试点副面散射场（彻底告别慢速逐点 PO）
+        a_test = float(np.max(np.hypot(pts_test[:, 0], pts_test[:, 1])))
+        _, H_sub_on_test, _ = compute_fpo_near_field_polar(
+            fpo_sub, pts_test,
+            z_func=lambda x, y: (x * x + y * y) / (4.0 * geom['F_main']),
+            a_max=a_test,
+            k_rho=cfg.sub_to_main_k_rho, k_phi=cfg.sub_to_main_k_phi,
+            return_E=False, return_H=True,
         )
-        # 投影到虚源主磁场极化 e_H 并剥离虚拟球面波因子 exp(-jk r)/(k r) 得到复方向图
         _, e_h_test, _ = gff.feed_far_polarization(feed, S_test, zf_hat)
         H_scalar = np.sum(H_sub_on_test * e_h_test, axis=-1)
         F_target_complex = H_scalar * (self.k * r_test) * np.exp(1j * self.k * r_test)
 
-        # 复最小二乘拟合展开系数（同时保留副面边缘绕射的幅相波纹）
         cos_gamma = np.clip(S_test @ dirs_glob.T, -1.0, 1.0)
         Psi_mat = np.exp(-0.5 * self.k * b * (1.0 - cos_gamma ** 2))
         M_all = len(dirs_glob)
@@ -317,6 +314,7 @@ def _summarize_cut(label: str, phi: float, theta_scan, E_far, H_far,
 
 
 def run_dual_analysis(cfg: DualReflectorConfig):
+    t_total0 = time.perf_counter()
     geom = build_cassegrain_geometry(cfg)
     feed = ComplexGaussianFeed(
         cfg.freq, edge_angle_deg=geom['theta_s_deg'],
@@ -333,40 +331,82 @@ def run_dual_analysis(cfg: DualReflectorConfig):
           f"副面 e={geom['e_sub']:g}, D_sub={geom['D_sub']:.3f} m ({geom['D_sub']/cfg.lam:.1f}λ), "
           f"F_eq={geom['F_eq']:g} m, θ_s={geom['theta_s_deg']:.3f}°")
 
-    # 1. 副面离散与入射场（FPO 与 FPO-GBMA 共用）
-    pos_sub, norm_sub, w_sub = generate_hyperboloid_quadrature(
+    # 1. Task 1: 按 GRASP 式 (4.108)-(4.109) 自适应离散副面（θ_0 = θ_m）并计算副面电流与 Spillover
+    t0 = time.perf_counter()
+    auto_sub_po1, auto_sub_po2 = grasp_po_grid_sizes(geom['D_sub'], cfg.lam, geom['theta_m_deg'])
+    sub_po1 = cfg.sub_po1 if cfg.sub_po1 > 0 else auto_sub_po1
+    sub_po2 = cfg.sub_po2 if cfg.sub_po2 > 0 else auto_sub_po2
+
+    pos_sub, norm_sub, w_sub, sub_nr_eff, sub_na_eff = generate_hyperboloid_quadrature(
         geom['a_h'], geom['b_h'], geom['z0_hyp'], geom['rho_sub_max'],
-        n_panels=cfg.sub_n_panels, gl_order=cfg.sub_gl_order, na_max=cfg.sub_na_max,
+        po1=sub_po1, po2=sub_po2, gl_order=cfg.sub_gl_order,
     )
-    _, H_inc_sub = feed.fields(pos_sub, focus_feed, feed_axis)
-    print(f"[副面采样] M_sub={len(w_sub)} 点")
+    E_inc_sub, H_inc_sub = feed.fields(pos_sub, focus_feed, feed_axis)
+    fpo_sub = build_fpo_subdomains(
+        pos_sub, norm_sub, w_sub, H_inc_sub, cfg.k, geom['D_sub'], n_sub=cfg.sub_fpo_n_sub
+    )
+    dt_task1 = time.perf_counter() - t0
+    print(f"\n[Task 1 副面电流] PO1={sub_nr_eff}, PO2={sub_na_eff} -> M_sub={len(w_sub)} 点 "
+          f"(子域 {fpo_sub['n_sub_active']} 个), 耗时 {dt_task1:.3f} s")
+    if cfg.calc_spillover:
+        p_sub, sp_sub = compute_spillover(E_inc_sub, H_inc_sub, norm_sub, w_sub, cfg.k)
+        print(f"                  Relative power hitting subreflector: {p_sub:.6f}  |  Spillover: {sp_sub:.4f} dB")
 
     theta_scan = np.linspace(*cfg.theta_scan_deg)
+    theta_max_scan = float(np.max(np.abs(theta_scan)))
     header = (f"\n{'算法':<12}{'切面':<8}{'CO峰(dBi)':>12}{'CX峰(dBi)':>12}"
               f"{'CX峰θ(°)':>10}{'主瓣XPD(dB)':>12}{'max|E_far|':>13}{'max|H_far|':>13}")
 
-    # 2. 两级 FPO 级联
+    # 2. Task 2 & 3: 两级极坐标 FPO 级联
     fpo_results = {}
     if cfg.run_fpo:
         t0 = time.perf_counter()
-        pos_main, norm_main, w_main, _ = generate_parabolic_quadrature(
+        auto_m_po1, auto_m_po2 = grasp_po_grid_sizes(geom['D_main'], cfg.lam, theta_max_scan)
+        m_po1 = cfg.main_po1 if cfg.main_po1 > 0 else max(auto_m_po1, 180)
+        # 方位向至少取 max(auto_m_po2, sub_po2)，与 GRASP 主面 PO2=115 对齐
+        m_po2 = cfg.main_po2 if cfg.main_po2 > 0 else max(auto_m_po2, sub_po2)
+        pos_main, norm_main, w_main, m_po1_eff = generate_parabolic_quadrature(
             geom['F_main'], geom['D_main'],
-            N_radial=cfg.main_n_radial, N_azimuth=cfg.main_n_azimuth,
-            mesh_mode='polar_ring', gl_order=3,
+            N_radial=m_po1, N_azimuth=m_po2,
+            mesh_mode='polar_ring',
         )
-        fpo_sub = build_fpo_subdomains(
-            pos_sub, norm_sub, w_sub, H_inc_sub, cfg.k, geom['D_sub'], n_sub=cfg.sub_fpo_n_sub
+        E_inc_main, H_inc_main, (kr, kp) = compute_fpo_near_field_polar(
+            fpo_sub, pos_main,
+            z_func=lambda x, y: (x * x + y * y) / (4.0 * geom['F_main']),
+            a_max=0.5 * geom['D_main'],
+            k_rho=cfg.sub_to_main_k_rho, k_phi=cfg.sub_to_main_k_phi,
+            return_E=cfg.calc_spillover, return_H=True,
         )
-        H_inc_main = compute_sub_to_main_fpo(
-            fpo_sub, pos_main, geom['D_main'], geom['F_main'], cfg.k, cfg.sub_to_main_k2d
-        )
-        t_s2m = time.perf_counter() - t0
+        dt_task2 = time.perf_counter() - t0
+        print(f"\n[Task 2 主面电流 (极坐标 2D 近场 FPO)] PO1={m_po1_eff}, PO2={m_po2} "
+              f"-> M_main={len(w_main)} 点, 粗网格 {kr}×{kp}={kr*kp} 点, 耗时 {dt_task2:.2f} s")
+        if cfg.calc_spillover:
+            p_main, sp_main = compute_spillover(E_inc_main, H_inc_main, norm_main, w_main, cfg.k)
+            print(f"                  Relative power hitting main reflector: {p_main:.6f}  |  Spillover: {sp_main:.4f} dB")
+
+        if cfg.verify_sub_to_main:
+            r_chk = np.linspace(0.0, 0.5 * geom['D_main'], 11)
+            phi_chk = np.deg2rad(23.0)
+            pts_chk = np.stack([r_chk * np.cos(phi_chk), r_chk * np.sin(phi_chk), r_chk**2 / (4.0 * geom['F_main'])], axis=-1)
+            _, H_chk_po = compute_po_near_field(
+                pos_sub, norm_sub, w_sub, H_inc_sub, cfg.k, pts_chk, return_E=False, return_H=True
+            )
+            _, H_chk_fpo, _ = compute_fpo_near_field_polar(
+                fpo_sub, pts_chk,
+                z_func=lambda x, y: (x * x + y * y) / (4.0 * geom['F_main']),
+                a_max=0.5 * geom['D_main'],
+                k_rho=cfg.sub_to_main_k_rho, k_phi=cfg.sub_to_main_k_phi,
+                return_E=False, return_H=True,
+            )
+            err_s2m = 20.0 * np.log10(
+                np.max(np.abs(H_chk_fpo - H_chk_po)) / np.max(np.abs(H_chk_po)) + 1e-30
+            )
+            print(f"                  [精度自检] 极坐标 2D 近场 FPO vs 直接近场 PO 误差 = {err_s2m:.1f} dB")
 
         t1 = time.perf_counter()
         fpo_main = build_fpo_subdomains(
             pos_main, norm_main, w_main, H_inc_main, cfg.k, geom['D_main'], n_sub=cfg.main_fpo_n_sub
         )
-        print(f"\n[双反 FPO] 主面采样 M_main={len(w_main)} 点, 副面->主面 2D 近场 FPO 耗时 {t_s2m:.2f} s")
         print(header)
         k_ff = 0
         for phi in cfg.phi_list:
@@ -379,13 +419,14 @@ def run_dual_analysis(cfg: DualReflectorConfig):
                 "Dual-FPO", phi, theta_scan, E_far, H_far,
                 cfg.pol_type, "Dual_FPO", cfg.save_cut,
             )
-        dt_ff = time.perf_counter() - t1
-        print(f"[双反 FPO] 主面远场耗时 {dt_ff:.3f} s (Chebyshev 节点 K={k_ff}/{len(theta_scan)})")
+        dt_task3 = time.perf_counter() - t1
+        print(f"[Task 3 主面远场 FPO] 耗时 {dt_task3:.3f} s (Chebyshev 节点 K={k_ff}/{len(theta_scan)})")
+        print(f"[Dual-FPO 总耗时] {dt_task1 + dt_task2 + dt_task3:.2f} s")
 
-    # 3. 虚源复 GB 展开 + 主面 FPO-GBMA
+    # 3. 虚源复 GB 展开 + 主面 FPO-GBMA（可选）
     if cfg.run_fpo_gbma:
         t0 = time.perf_counter()
-        v_exp = VirtualFeedGBExpansion(cfg, geom, pos_sub, norm_sub, w_sub, H_inc_sub, feed)
+        v_exp = VirtualFeedGBExpansion(cfg, geom, fpo_sub, feed)
         dt_exp = time.perf_counter() - t0
         n_in = sum(1 for b in v_exp.beams if b.inside)
         print(f"\n[双反 FPO-GBMA] 虚源复 GB 展开: M={len(v_exp.beams)} (口径内 {n_in}/{len(v_exp.beams)}), "
@@ -416,11 +457,69 @@ def run_dual_analysis(cfg: DualReflectorConfig):
             msg += f", 相对 Dual-FPO 最大误差 {max_rel:.2e} = {20*np.log10(max(max_rel,1e-30)):.1f} dB"
         print(msg + ")")
 
+    # 4. 双级全 GBMA（副面凸双曲面近场 GBMA -> 主面虚源复展开 FPO-GBMA，全程零数值面元积分）
+    if cfg.run_full_gbma:
+        t0 = time.perf_counter()
+        hyp_refl = HyperboloidReflector(
+            geom['a_h'], geom['b_h'], geom['z0_hyp'],
+            geom['rho_sub_max'], geom['z_F2'], geom['z_sub_rim'],
+        )
+        sub_gbma = SubreflectorGBMA(
+            feed, hyp_refl,
+            w_spot_lam=cfg.sub_gbma_w_spot_lam,
+            cone_margin=cfg.gbma_cone_margin,
+            reg=cfg.gbma_reg,
+        )
+        dt_s1 = time.perf_counter() - t0
+
+        t1 = time.perf_counter()
+        dual_gb = DualStageGBMAExpansion(
+            sub_gbma, geom, feed,
+            main_w_scale=cfg.gbma_w_scale,
+            main_dtheta_factor=cfg.gbma_dtheta_factor,
+            cone_margin=cfg.gbma_cone_margin,
+            n_beams_min=cfg.gbma_n_beams_min,
+            reg=cfg.gbma_reg,
+            interp_k_rho=cfg.full_gbma_interp_k_rho,
+            interp_k_phi=cfg.full_gbma_interp_k_phi,
+        )
+        dt_s2 = time.perf_counter() - t1
+
+        print(f"\n[双级全 GBMA] Stage1 副面 GBMA: M_sub={len(sub_gbma.beams)} (w_spot={sub_gbma.w_spot*1e3:.1f}mm, "
+              f"LSQ={sub_gbma.lsq_rel_err:.2e}, {dt_s1*1e3:.0f} ms)")
+        print(f"              Stage2 主面展开: M_main={len(dual_gb.beams)} (测试点 {dual_gb.n_test}, "
+              f"Δθ={dual_gb.dtheta_deg:.2f}°, LSQ={dual_gb.lsq_rel_err:.2e}, {dt_s2:.2f} s)")
+
+        t2 = time.perf_counter()
+        print(header)
+        k_used = 0
+        max_rel = 0.0
+        for phi in cfg.phi_list:
+            phi = float(phi)
+            E_far, H_far, k_used = compute_fpo_gbma_far_field(
+                dual_gb, theta_scan, phi, n_cheb_nodes=cfg.fpo_gbma_cheb_nodes
+            )
+            _summarize_cut(
+                "Full-GBMA", phi, theta_scan, E_far, H_far,
+                cfg.pol_type, "Dual_Full_GBMA", cfg.save_cut,
+            )
+            if phi in fpo_results:
+                E_ref = fpo_results[phi][0]
+                rel = np.max(np.abs(E_far - E_ref)) / np.max(np.abs(E_ref))
+                max_rel = max(max_rel, float(rel))
+        dt_ff = time.perf_counter() - t2
+        msg = (f"[双级全 GBMA] 主面远场 {dt_ff*1e3:.1f} ms (K={k_used}/{len(theta_scan)}), "
+               f"全链路总耗时 {dt_s1 + dt_s2 + dt_ff:.2f} s")
+        if fpo_results:
+            msg += f", 相对 Dual-FPO 最大误差 {max_rel:.2e} = {20*np.log10(max(max_rel,1e-30)):.1f} dB"
+        print(msg)
+
 
 if __name__ == "__main__":
     config = DualReflectorConfig(
-        # run_fpo=False,
-        # run_fpo_gbma=False,
+        run_fpo=True,
+        run_fpo_gbma=False,
+        run_full_gbma=True,
         freq=15.0e9,
         D_main=10.0,
         f_over_D=0.6,
@@ -429,9 +528,10 @@ if __name__ == "__main__":
         edge_taper_db=-12.0,
         feed_pol_deg=0.0,
         pol_type='ludwig3',
-        theta_scan_deg=(-2.0, 2.0, 401),
+        theta_scan_deg=(-5.0, 5.0, 1001),
         phi_list=(0.0,),
         save_cut=True,
-        fpo_gbma_cheb_nodes=40,
+        calc_spillover=True,
+        verify_sub_to_main=True,
     )
     run_dual_analysis(config)
