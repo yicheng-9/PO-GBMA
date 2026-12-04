@@ -133,9 +133,9 @@ def plot_cut_files(file_list, labels=None, title="方向图对比", linestyles=N
     if ylim:
         plt.ylim(ylim)
 
-    if save_path:
-        plt.savefig(save_path, dpi=150, bbox_inches='tight')
-        print(f"图片已保存至 {save_path}")
+    # if save_path:
+        # plt.savefig(save_path, dpi=150, bbox_inches='tight')
+        # print(f"图片已保存至 {save_path}")
 
     if show:
         

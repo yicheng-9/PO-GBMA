@@ -22,6 +22,9 @@ gbma_dual.py
 """
 from __future__ import annotations
 import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+from scipy.spatial import cKDTree
 
 import gb_farfield as gff
 import gb_single as gs
@@ -285,49 +288,88 @@ class SubreflectorGBMA:
 
 
 class DualStageGBMAExpansion:
-    """第二级：以主焦点 F1 为虚源相心，用副面近场 GBMA 输出构建主面 FPO-GBMA 展开。"""
+    """第二级：以主焦点 F1 为虚源相心，用副面近场 GBMA 输出构建主面 FPO-GBMA 展开。
+
+    支持两种主面波束展开模式（main_mode）：
+    - 'local_sparse'（推荐默认，方式 2）：主面局域窄光斑 + 匹配球面波前曲率
+      Q^i(0) = 1/d_m - j * 2/(k * w_spot^2)，按目标奈奎斯特截止角 theta_nyq_deg 确定间距
+      Δx = λ / (2 sin θ_Nyq)，并用 cKDTree 构造稀疏矩阵 Ψ 与 Jacobi 预处理共轭梯度（CG）
+      将求解复杂度从稠密 O(M^3) 降至准 O(M)；
+    - 'waist_f1'（方式 1，兼容旧版）：束腰置于主焦点 F1，受衍射下限 w_min = sqrt(4F/k) 约束。
+    """
 
     def __init__(self, sub_gbma: SubreflectorGBMA, geom: dict, feed,
                  main_w_scale: float = 1.25,
                  main_dtheta_factor: float = 0.80,
-                 cone_margin: float = 1.15,
+                 cone_margin: float = 1.12,
                  n_beams_min: int = 75,
-                 reg: float = 1e-8,
+                 reg: float = 1e-6,
                  use_polar_interp: bool = True,
-                 interp_k_rho: int = 56,
-                 interp_k_phi: int = 12):
+                 interp_k_rho: int = 64,
+                 interp_k_phi: int = 12,
+                 main_mode: str = 'local_sparse',
+                 theta_nyq_deg: float = 2.2,
+                 spacing_ratio: float = 0.90,
+                 cutoff_sigma: float = 4.0,
+                 cg_rtol: float = 1e-5,
+                 cg_maxiter: int = 500):
         self.k = float(feed.k)
+        self.lam = float(feed.lam)
+        self.main_mode = str(main_mode)
         self.refl = ParabolicReflector(geom['F_main'], geom['D_main'], 0.0, 0.0)
         W = self.refl.focus()
         zf_hat = np.array([0.0, 0.0, -1.0])
         df = geom['F_main']
-
         theta_rim = self.refl.theta_extent(W, zf_hat)
         theta_max = float(theta_rim * cone_margin)
 
-        # 方向 4：适当放宽主面 w_scale（如 1.75-2.0），将 500λ 主面波束数压缩至 ~300-400 束
         w_min = float(np.sqrt(4.0 * df / self.k))
         w_max = float(self.refl.D / 4.0)
-        w = float(np.clip(main_w_scale * w_min, w_min * 1.001, w_max))
-        kw2_4 = self.k * (w ** 2) / 4.0
-        b = float(kw2_4 - np.sqrt(max(kw2_4 ** 2 - df ** 2, 0.0)))
-        self.b = b
-        self.w0 = float(np.sqrt(2.0 * b / self.k))
-        self.w_refl = w
 
-        dtheta_13 = float(np.sqrt(8.0 * np.log(4.0) / (3.0 * self.k * b)))
-        dtheta = dtheta_13 * float(np.clip(main_dtheta_factor, 0.2, 1.0))
-        dirs_loc = gff.hex_directions_chou2001(theta_max, dtheta)
-        if n_beams_min and len(dirs_loc) < int(n_beams_min):
-            ratio = np.sqrt(len(dirs_loc) / float(n_beams_min))
-            dtheta *= max(ratio * 0.95, 0.2)
+        if self.main_mode == 'local_sparse':
+            # 按目标奈奎斯特截止角确定主面波束间距 Δx 与局域窄光斑 w_spot
+            th_nyq = max(float(theta_nyq_deg), 0.5)
+            dx_target = self.lam / (2.0 * np.sin(np.deg2rad(th_nyq)))
+            w_spot = float(np.clip(dx_target / spacing_ratio, 3.0 * self.lam, 1.15 * w_min))
+            dx_eff = float(spacing_ratio * w_spot)
+            dtheta = float(dx_eff / df)
+            self.w_refl = w_spot
+            self.dx_eff = dx_eff
+            self.theta_nyq_deg = float(np.rad2deg(np.arcsin(min(self.lam / (2.0 * dx_eff), 0.999))))
+            self.b = 0.0
+            self.w0 = w_spot
+
             dirs_loc = gff.hex_directions_chou2001(theta_max, dtheta)
-        dirs_glob = gff.rotate_to_global(dirs_loc, zf_hat)
+            if n_beams_min and len(dirs_loc) < int(n_beams_min):
+                ratio = np.sqrt(len(dirs_loc) / float(n_beams_min))
+                dtheta *= max(ratio * 0.95, 0.2)
+                dirs_loc = gff.hex_directions_chou2001(theta_max, dtheta)
+            dirs_glob = gff.rotate_to_global(dirs_loc, zf_hat)
+            test_loc = gff.hex_directions_chou2001(theta_max, dtheta * 0.58)
+            S_test_all = gff.rotate_to_global(test_loc, zf_hat)
+        else:
+            w = float(np.clip(main_w_scale * w_min, w_min * 1.001, w_max))
+            kw2_4 = self.k * (w ** 2) / 4.0
+            b = float(kw2_4 - np.sqrt(max(kw2_4 ** 2 - df ** 2, 0.0)))
+            self.b = b
+            self.w0 = float(np.sqrt(2.0 * b / self.k))
+            self.w_refl = w
+            dtheta_13 = float(np.sqrt(8.0 * np.log(4.0) / (3.0 * self.k * b)))
+            dtheta = dtheta_13 * float(np.clip(main_dtheta_factor, 0.2, 1.0))
+            dirs_loc = gff.hex_directions_chou2001(theta_max, dtheta)
+            if n_beams_min and len(dirs_loc) < int(n_beams_min):
+                ratio = np.sqrt(len(dirs_loc) / float(n_beams_min))
+                dtheta *= max(ratio * 0.95, 0.2)
+                dirs_loc = gff.hex_directions_chou2001(theta_max, dtheta)
+            dirs_glob = gff.rotate_to_global(dirs_loc, zf_hat)
+            test_loc = gff.hex_directions_chou2001(theta_max, dtheta / 2.0)
+            S_test_all = gff.rotate_to_global(test_loc, zf_hat)
+            self.dx_eff = float(dtheta * df)
+            self.theta_nyq_deg = float(np.rad2deg(np.arcsin(min(self.lam / (2.0 * self.dx_eff), 0.999))))
 
-        test_loc = gff.hex_directions_chou2001(theta_max, dtheta / 2.0)
-        S_test = gff.rotate_to_global(test_loc, zf_hat)
+        # 筛选落盘测试点
         pts_test, r_test, valid_test = [], [], []
-        for idx_t, d_t in enumerate(S_test):
+        for idx_t, d_t in enumerate(S_test_all):
             O_t = self.refl.hit_ray(W, d_t)
             if O_t is not None:
                 pts_test.append(O_t)
@@ -335,11 +377,9 @@ class DualStageGBMAExpansion:
                 valid_test.append(idx_t)
         pts_test = np.asarray(pts_test, dtype=float)
         r_test = np.asarray(r_test, dtype=float)
-        S_test = S_test[valid_test]
+        S_test = S_test_all[valid_test]
 
-        # 第一级副面近场 GBMA -> 主面测试点：
-        # 按虚焦点 F1 剥离总散射场的球面波因子 exp(-jk r_F1)/(k r_F1) 后，
-        # 剩余慢变复包络仅需在 (k_rho × k_phi) 个极坐标粗节点上评估并插值至全部测试点
+        # 第一级副面近场 GBMA -> 主面测试点（虚焦点 F1 相位剥离 + 极坐标插值）
         _, e_h_test, _ = gff.feed_far_polarization(feed, S_test, zf_hat)
         if use_polar_interp and (interp_k_rho * interp_k_phi < len(pts_test)):
             rho_f = np.hypot(pts_test[:, 0], pts_test[:, 1])
@@ -362,46 +402,122 @@ class DualStageGBMAExpansion:
             )
             F_vec_test = np.einsum('np,npc->nc', W_phi, tmp)
             F_target_complex = np.sum(F_vec_test * e_h_test, axis=-1)
+            H_target_complex = F_target_complex * (np.exp(-1j * self.k * r_test) / (self.k * r_test))
             self.n_sub_eval = int(interp_k_rho) * int(interp_k_phi)
         else:
             _, H_sub_on_test = sub_gbma.scattered_near_field(pts_test, return_E=False, return_H=True)
-            H_scalar = np.sum(H_sub_on_test * e_h_test, axis=-1)
-            F_target_complex = H_scalar * (self.k * r_test) * np.exp(1j * self.k * r_test)
+            H_target_complex = np.sum(H_sub_on_test * e_h_test, axis=-1)
+            F_target_complex = H_target_complex * (self.k * r_test) * np.exp(1j * self.k * r_test)
             self.n_sub_eval = len(pts_test)
-
-        cos_gamma = np.clip(S_test @ dirs_glob.T, -1.0, 1.0)
-        Psi_mat = np.exp(-0.5 * self.k * b * (1.0 - cos_gamma ** 2))
-        M_all = len(dirs_glob)
-        if reg > 0.0:
-            # 正则化正规方程 (Ψ^H Ψ + λ I) c = Ψ^H F，数学上与增广最小二乘等价，速度比 SVD lstsq 快 ~10 倍
-            scale = np.linalg.norm(Psi_mat) / np.sqrt(max(Psi_mat.size, 1))
-            gram = Psi_mat.conj().T @ Psi_mat
-            gram.flat[::M_all + 1] += reg * (scale * scale)
-            rhs = Psi_mat.conj().T @ F_target_complex
-            c_far_all = np.linalg.solve(gram, rhs)
-        else:
-            c_far_all, *_ = np.linalg.lstsq(Psi_mat, F_target_complex, rcond=None)
-        self.lsq_rel_err = float(
-            np.linalg.norm(Psi_mat @ c_far_all - F_target_complex)
-            / max(np.linalg.norm(F_target_complex), 1e-30)
-        )
 
         keep = [i for i, d in enumerate(dirs_glob) if self.refl.hit_ray(W, d) is not None]
         dirs_k = dirs_glob[keep]
-        c_k = c_far_all[keep]
+        O_k = np.array([self.refl.hit_ray(W, d) for d in dirs_k], dtype=float)
+        d_m_k = np.linalg.norm(O_k - W[None, :], axis=1)
         _, e_h_k, _ = gff.feed_far_polarization(feed, dirs_k, zf_hat)
+        M_b = len(dirs_k)
 
-        beams = []
-        for d, e_h, cf in zip(dirs_k, e_h_k, c_k):
-            O = self.refl.hit_ray(W, d)
-            d_m = float(np.linalg.norm(O - W))
-            lm = gs.LocalSurfaceModel(self.refl.F, self.refl.D, 0.0, 0.0, O)
-            to_loc = np.stack([lm.xhat, lm.yhat, lm.zhat])
-            h0 = complex(cf) * np.exp(-1j * self.k * d_m) / (self.k * (d_m + 1j * b))
-            bm = gs.GaussianBeam(b, d_m, to_loc @ d, to_loc @ e_h, k=self.k, H0_complex=h0)
-            beams.append(GBBeamEntry(O, d_m, d, lm, bm, h0, self.refl.inside(O)))
+        if self.main_mode == 'local_sparse':
+            # cKDTree 局域邻域搜索 + 全向量化稀疏矩阵 CSR 组装（零逐束局部坐标系循环，与 bm_u.H 逐位一致）
+            tree = cKDTree(pts_test)
+            near_lists = tree.query_ball_point(O_k, r=float(cutoff_sigma) * self.w_refl)
+            lengths = np.fromiter((len(lst) for lst in near_lists), dtype=np.int32, count=M_b)
+            total_nnz = int(np.sum(lengths))
+            rows = (np.concatenate([np.asarray(lst, dtype=np.int32) for lst in near_lists])
+                    if total_nnz else np.empty(0, dtype=np.int32))
+            cols = np.repeat(np.arange(M_b, dtype=np.int32), lengths)
 
-        self.beams = beams
-        self.batch_solver = BatchChouPathakSolver(beams, self.k)
+            Q0_arr = (1.0 / d_m_k) - 1j * (2.0 / (self.k * self.w_refl * self.w_refl))
+            invQ_arr = 1.0 / Q0_arr
+            L_eff_arr = np.real(invQ_arr)
+            b_eff_arr = np.imag(invQ_arr)
+
+            # 全局坐标系直接计算波束轴向投影 zi、横向距离平方 r2_perp 与一阶纵向分量 xi
+            dr = pts_test[rows] - O_k[cols]
+            d_c = dirs_k[cols]
+            eh_c = e_h_k[cols]
+            eh_t = e_h_test[rows]
+            zi = np.einsum('ij,ij->i', dr, d_c)
+            xi = np.einsum('ij,ij->i', dr, eh_c)
+            r2_perp = np.maximum(np.einsum('ij,ij->i', dr, dr) - zi * zi, 0.0)
+
+            L_c = L_eff_arr[cols]
+            b_c = b_eff_arr[cols]
+            denom = (L_c + zi) + 1j * b_c
+            Qz = 1.0 / denom
+            amp = (L_c + 1j * b_c) / denom
+            ph = -1j * self.k * (zi + 0.5 * Qz * r2_perp)
+            pol_proj = np.einsum('ij,ij->i', eh_c, eh_t) - (Qz * xi) * np.einsum('ij,ij->i', d_c, eh_t)
+            vals = amp * np.exp(ph) * pol_proj
+
+            Psi_sp = sp.csr_matrix(
+                (vals, (rows, cols)), shape=(len(pts_test), M_b), dtype=np.complex128,
+            )
+            # 稀疏 Hermitian 正定正规方程 + Jacobi 预处理共轭梯度 (准 O(M))
+            G_sp = (Psi_sp.conj().T @ Psi_sp).tocsr()
+            rhs = Psi_sp.conj().T @ H_target_complex
+            if reg > 0.0:
+                diag_mean = float(np.mean(np.real(G_sp.diagonal())))
+                G_sp = G_sp + (reg * diag_mean) * sp.eye(M_b, format='csr', dtype=np.complex128)
+            inv_diag = 1.0 / np.maximum(np.real(G_sp.diagonal()), 1e-30)
+            M_pre = spla.LinearOperator((M_b, M_b), matvec=lambda x: inv_diag * x, dtype=np.complex128)
+            cg_it = [0]
+            c_loc, _ = spla.cg(
+                G_sp, rhs, M=M_pre, rtol=float(cg_rtol), maxiter=int(cg_maxiter),
+                callback=lambda _: cg_it.__setitem__(0, cg_it[0] + 1),
+            )
+            self.cg_iters = cg_it[0]
+            self.nnz_per_row = float(G_sp.nnz) / max(M_b, 1)
+            self.lsq_rel_err = float(
+                np.linalg.norm(Psi_sp @ c_loc - H_target_complex)
+                / max(np.linalg.norm(H_target_complex), 1e-30)
+            )
+
+            # 直接批量数组构造 BatchChouPathakSolver，零 Python 对象循环（并保存原始数组供后续赋形复用）
+            self.O_k = O_k
+            self.d_m_k = d_m_k
+            self.dirs_k = dirs_k
+            self.e_h_k = e_h_k
+            self.L_eff = L_eff_arr
+            self.b_eff = b_eff_arr
+            self.coeffs = c_loc
+            self.batch_solver = BatchChouPathakSolver.from_parabolic_arrays(
+                self.refl.F, self.refl.D, 0.0, 0.0,
+                O_k, dirs_k, e_h_k, L_eff_arr, b_eff_arr, c_loc, self.k,
+            )
+            self.beams = [None] * M_b  # 保持 len(self.beams) 接口兼容
+        else:
+            cos_gamma = np.clip(S_test @ dirs_glob.T, -1.0, 1.0)
+            Psi_mat = np.exp(-0.5 * self.k * self.b * (1.0 - cos_gamma ** 2))
+            M_all = len(dirs_glob)
+            if reg > 0.0:
+                scale = np.linalg.norm(Psi_mat) / np.sqrt(max(Psi_mat.size, 1))
+                gram = Psi_mat.conj().T @ Psi_mat
+                gram.flat[::M_all + 1] += reg * (scale * scale)
+                rhs = Psi_mat.conj().T @ F_target_complex
+                c_far_all = np.linalg.solve(gram, rhs)
+            else:
+                c_far_all, *_ = np.linalg.lstsq(Psi_mat, F_target_complex, rcond=None)
+            self.cg_iters = 0
+            self.nnz_per_row = float(M_all)
+            self.lsq_rel_err = float(
+                np.linalg.norm(Psi_mat @ c_far_all - F_target_complex)
+                / max(np.linalg.norm(F_target_complex), 1e-30)
+            )
+            c_k = c_far_all[keep]
+            h0_arr = c_k * np.exp(-1j * self.k * d_m_k) / (self.k * (d_m_k + 1j * self.b))
+            b_arr = np.full(M_b, self.b, dtype=float)
+            self.O_k = O_k
+            self.d_m_k = d_m_k
+            self.dirs_k = dirs_k
+            self.e_h_k = e_h_k
+            self.L_eff = d_m_k
+            self.b_eff = b_arr
+            self.coeffs = h0_arr
+            self.batch_solver = BatchChouPathakSolver.from_parabolic_arrays(
+                self.refl.F, self.refl.D, 0.0, 0.0,
+                O_k, dirs_k, e_h_k, d_m_k, b_arr, h0_arr, self.k,
+            )
+            self.beams = [None] * M_b
         self.dtheta_deg = float(np.rad2deg(dtheta))
         self.n_test = len(pts_test)

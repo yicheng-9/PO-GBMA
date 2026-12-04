@@ -71,7 +71,7 @@ class DualReflectorConfig:
     save_cut: bool = True                     # 是否保存 .cut 文件
 
     # ---- 副面与主面自适应网格（0 = 按 GRASP §4.2.1.3.1 式 4.108-4.109 自动确定）----
-    po_safety_margin: float = 1.0        # 双反自动网格安全余量倍数（压低远旁瓣求积本底）
+    po_safety_margin: float = 1.25            # 双反自动网格安全余量倍数（压低远旁瓣求积本底）
     sub_po1: int = 0                          # 副面径向总求积点数（0=自动）
     sub_po2: int = 0                          # 副面外缘方位点数（0=自动）
     sub_gl_order: int = 3                     # 副面径向每区间 GL 阶数
@@ -97,7 +97,9 @@ class DualReflectorConfig:
     gbma_dtheta_factor: float = 0.80
     gbma_cone_margin: float = 1.15
     gbma_n_beams_min: int = 75
-    gbma_reg: float = 1e-8
+    gbma_reg: float = 1e-6
+    gbma_main_mode: str = 'local_sparse'     # 'local_sparse'(局域窄光斑+稀疏CG) | 'waist_f1'
+    gbma_theta_nyq_deg: float = 0.0          # 0=按 1.05*theta_max_scan 自动确定主面奈奎斯特截止角
     fpo_gbma_cheb_nodes: int = 32
     full_gbma_interp_k_rho: int = 56          # 副面->主面极坐标径向插值节点（解析副面绕射波纹）
     full_gbma_interp_k_phi: int = 12          # 副面->主面极坐标环向插值节点（偏馈时建议 24-32）
@@ -477,6 +479,7 @@ def run_dual_analysis(cfg: DualReflectorConfig):
         dt_s1 = time.perf_counter() - t0
 
         t1 = time.perf_counter()
+        th_nyq_auto = cfg.gbma_theta_nyq_deg if cfg.gbma_theta_nyq_deg > 0 else max(2.0, 1.05 * theta_max_scan)
         dual_gb = DualStageGBMAExpansion(
             sub_gbma, geom, feed,
             main_w_scale=cfg.gbma_w_scale,
@@ -486,13 +489,17 @@ def run_dual_analysis(cfg: DualReflectorConfig):
             reg=cfg.gbma_reg,
             interp_k_rho=cfg.full_gbma_interp_k_rho,
             interp_k_phi=cfg.full_gbma_interp_k_phi,
+            main_mode=cfg.gbma_main_mode,
+            theta_nyq_deg=th_nyq_auto,
         )
         dt_s2 = time.perf_counter() - t1
 
         print(f"\n[双级全 GBMA] Stage1 副面 GBMA: M_sub={len(sub_gbma.beams)} (w_spot={sub_gbma.w_spot*1e3:.1f}mm, "
               f"LSQ={sub_gbma.lsq_rel_err:.2e}, {dt_s1*1e3:.0f} ms)")
-        print(f"              Stage2 主面展开: M_main={len(dual_gb.beams)} (测试点 {dual_gb.n_test}, "
-              f"Δθ={dual_gb.dtheta_deg:.2f}°, LSQ={dual_gb.lsq_rel_err:.2e}, {dt_s2:.2f} s)")
+        print(f"              Stage2 主面展开 [{dual_gb.main_mode}]: M_main={len(dual_gb.beams)} "
+              f"(w={dual_gb.w_refl*1e3:.1f}mm, θ_Nyq={dual_gb.theta_nyq_deg:.2f}°, "
+              f"nnz/行={dual_gb.nnz_per_row:.0f}, CG={dual_gb.cg_iters}步, "
+              f"LSQ={dual_gb.lsq_rel_err:.2e}, {dt_s2:.2f} s)")
 
         t2 = time.perf_counter()
         print(header)
@@ -532,7 +539,7 @@ if __name__ == "__main__":
         edge_taper_db=-12.0,
         feed_pol_deg=0.0,
         pol_type='ludwig3',
-        theta_scan_deg=(-5.0, 5.0, 601),
+        theta_scan_deg=(-5.0, 5.0, 1001),
         phi_list=(0.0,),
         save_cut=True,
         calc_spillover=True,
