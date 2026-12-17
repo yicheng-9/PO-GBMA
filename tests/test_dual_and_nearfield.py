@@ -1,0 +1,587 @@
+"""近场 GBMA（含内区边缘剪枝验证）与双反射面 Full-GBMA vs GRASP 回归测试。"""
+from __future__ import annotations
+from types import SimpleNamespace
+from pathlib import Path
+import sys
+import unittest
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from pogbma.core.feed_csp import ComplexGaussianFeed
+from pogbma.core.surface import (
+    ParabolicReflector,
+    ShapedParabolicReflector,
+    HyperboloidReflector,
+    LocalSurfaceModel,
+)
+from pogbma.core.ticra_field import (
+    project_polarization,
+    safe_db,
+    load_cut_file,
+    compare_pattern_cuts,
+    spherical_hats,
+)
+from pogbma.mesh.quadrature import (
+    po_mesh_sizes,
+    generate_parabolic_quadrature,
+    generate_hyperboloid_quadrature,
+)
+from pogbma.solvers.po.fpo_solver import build_fpo_subdomains, compute_fpo_far_field
+from pogbma.solvers.po.fpo_nearfield import (
+    compute_po_near_field,
+    compute_fpo_near_field_cut,
+    compute_fpo_near_field_polar,
+)
+from pogbma.solvers.gbma import gb_single as gs
+from pogbma.solvers.gbma.farfield import (
+    GBBeamEntry,
+    BatchChouPathakSolver,
+    build_gbma_expansion,
+    compute_fpo_gbma_far_field,
+)
+from pogbma.solvers.gbma.nearfield import (
+    BatchChouPathakNearFieldSolver,
+    compute_gbma_near_field,
+    compute_fpo_gbma_near_field_cut,
+    compute_fpo_gbma_near_field_2d,
+)
+from pogbma.solvers.gbma.dual_stage import (
+    build_cassegrain_geometry,
+    SubreflectorGBMA,
+    DualStageGBMAExpansion,
+    _hex_disk_points,
+)
+from pogbma.solvers.gbma.vector_expand import (
+    hex_xy_to_sheared_ij,
+    make_hex_fft_spd_preconditioner,
+)
+from pogbma.solvers.gbma.abcd_dual import (
+    propagate_gaussian_beam_abcd,
+    DirectABCDDualGBMA,
+)
+from pogbma.solvers.gbma.virtual_aux import VirtualAuxHexFFTExpansion
+from pogbma.solvers.sbr.sbr_dual import sbr_go_subreflector_to_main
+
+
+class TestDualAndNearField(unittest.TestCase):
+    def test_nearfield_po_fpo_gbma_and_edge_skip(self):
+        freq = 12e9
+        D, F = 1.0, 0.6
+        feed = ComplexGaussianFeed(freq, edge_angle_deg=45.0, edge_taper_db=-12.0)
+        focus = np.array([0.0, 0.0, F])
+        feed_axis = np.array([0.0, 0.0, -1.0])
+
+        xs = np.linspace(0.0, 0.8, 41)
+        obs = np.stack([xs, np.zeros_like(xs), np.full_like(xs, 1.5)], axis=-1)
+
+        nr, na = po_mesh_sizes(D, feed.lam, theta_max_deg=60.0, max_step_lam=0.4)
+        pos, norms, weights, _ = generate_parabolic_quadrature(F, D, nr, na, mesh_mode="polar_ring")
+        _, H_inc = feed.fields(pos, focus, feed_axis)
+        fpo_data = build_fpo_subdomains(pos, norms, weights, H_inc, feed.k, D, n_sub=8)
+
+        E_po, _ = compute_po_near_field(pos, norms, weights, H_inc, feed.k, obs)
+        E_fpo, _, _ = compute_fpo_near_field_cut(fpo_data, obs, scan_coord=xs)
+
+        cfg = SimpleNamespace(
+            F=F, D=D, offset_x=0.0, offset_y=0.0,
+            gbma_beam_mode="multi", gbma_w_rel=0.25,
+            gbma_cone_margin=1.15, gbma_n_beams_min=55, gbma_reg=1e-8,
+        )
+        exp = build_gbma_expansion(feed, cfg, verbose=False)
+        E_gb_full, _ = compute_gbma_near_field(exp, obs, skip_interior_edge=False)
+        E_gb_skip, _ = compute_gbma_near_field(exp, obs, skip_interior_edge=True)
+
+        pk = float(np.max(np.abs(E_po[:, 0])))
+        err_fpo = float(safe_db(np.max(np.abs(E_fpo[:, 0] - E_po[:, 0])) / pk))
+        err_gb = float(safe_db(np.max(np.abs(E_gb_full[:, 0] - E_po[:, 0])) / pk))
+        rms_gb = float(safe_db(np.sqrt(np.mean(np.abs(E_gb_full[:, 0] - E_po[:, 0]) ** 2)) / pk))
+        err_skip = float(safe_db(np.max(np.abs(E_gb_skip[:, 0] - E_gb_full[:, 0])) / pk))
+
+        self.assertLess(err_fpo, -70.0)
+        self.assertLess(err_gb, -26.0)
+        self.assertLess(rms_gb, -33.0)
+        self.assertLess(err_skip, -100.0)
+
+    def test_dual_full_gbma_and_sbr_vs_grasp_benchmark(self):
+        geom = build_cassegrain_geometry(D_main=10.0, f_over_D=0.6, foci_dist_rel=0.5, sub_eccentricity=1.5)
+        feed = ComplexGaussianFeed(15.0e9, edge_angle_deg=geom["theta_s_deg"], edge_taper_db=-12.0)
+
+        # 1. SBR Deschamps 曲率解析自检
+        pos_chk = np.array([[0.5, 0.0, 0.25 / (4.0 * 6.0)], [2.5, 1.0, (6.25 + 1.0) / (4.0 * 6.0)]])
+        _, _, _, (e1, e2) = sbr_go_subreflector_to_main(feed, geom, pos_chk)
+        self.assertLess(max(e1, e2), 1e-13)
+
+        # 2. Full-GBMA 两级级联与近场剪枝一致性
+        hyp = HyperboloidReflector(
+            geom["a_h"], geom["b_h"], geom["z0_hyp"],
+            geom["rho_sub_max"], geom["z_F2"], geom["z_sub_rim"],
+        )
+        sub_gbma = SubreflectorGBMA(feed, hyp, w_spot_lam=4.0, cone_margin=1.15, reg=1e-6)
+        _, H_full = sub_gbma.scattered_near_field(pos_chk, skip_interior_edge=False)
+        _, H_skip = sub_gbma.scattered_near_field(pos_chk, skip_interior_edge=True)
+        err_sub_skip = float(safe_db(np.max(np.abs(H_skip - H_full)) / np.max(np.abs(H_full))))
+        self.assertLess(err_sub_skip, -100.0)
+
+        dual_gb = DualStageGBMAExpansion(
+            sub_gbma, geom, feed,
+            main_w_scale=1.25, main_dtheta_factor=0.80,
+            cone_margin=1.15, n_beams_min=75, reg=1e-6,
+            interp_k_rho=56, interp_k_phi=12,
+            main_mode="local_sparse", theta_nyq_deg=2.2,
+        )
+        theta = np.linspace(-2.0, 2.0, 201)
+        E_far, _, _ = compute_fpo_gbma_far_field(dual_gb, theta, 0.0, n_cheb_nodes=32)
+        E1, E2 = project_polarization(E_far, theta, 0.0, kind="ludwig3")
+        test_cut = {"theta": theta, "phi": 0.0, "e1": E1, "e2": E2}
+
+        ref_path = ROOT / "data" / "grasp_ref" / "dual_grasp.cut"
+        if ref_path.exists():
+            ref_cut = load_cut_file(ref_path)[0]
+            metrics = compare_pattern_cuts(ref_cut, test_cut, component="co", theta_window=(-2.0, 2.0))
+            self.assertLess(abs(metrics["peak_diff_db"]), 0.05)
+            self.assertLess(metrics["max_amp_err_db"], -38.0)
+            self.assertLess(metrics["rms_amp_err_db"], -48.0)
+
+    def test_nearfield_2d_pruning_auto_cheb_and_nf_term(self):
+        """验证近场 2D 逐对剪枝、1D/2D 自动 Chebyshev BLAS 重建及完整 1/(jkR) 近场核。"""
+        freq = 12e9
+        D, F = 1.0, 0.6
+        feed = ComplexGaussianFeed(freq, edge_angle_deg=45.0, edge_taper_db=-12.0)
+        cfg = SimpleNamespace(
+            F=F, D=D, offset_x=0.0, offset_y=0.0,
+            gbma_beam_mode="multi", gbma_w_rel=0.25,
+            gbma_cone_margin=1.15, gbma_n_beams_min=55, gbma_reg=1e-8,
+        )
+        exp = build_gbma_expansion(feed, cfg, verbose=False)
+
+        # 1. 1D 自动 Chebyshev + 2D 逐对剪枝与直算一致性
+        xs = np.linspace(0.0, 0.8, 61)
+        obs = np.stack([xs, np.zeros_like(xs), np.full_like(xs, 1.5)], axis=-1)
+        nf = BatchChouPathakNearFieldSolver(exp.batch_solver)
+        P_full, _, r_nf = nf.evaluate_envelopes(obs, return_H=False, skip_interior_edge=False)
+        P_skip, _, _ = nf.evaluate_envelopes(obs, return_H=False, skip_interior_edge=True)
+        ph = np.exp(-1j * feed.k * r_nf)
+        E_full = np.einsum("mn,mni->ni", ph, P_full)
+        E_skip = np.einsum("mn,mni->ni", ph, P_skip)
+        pk = float(np.max(np.linalg.norm(E_full, axis=-1)))
+        self.assertLess(float(safe_db(np.max(np.linalg.norm(E_skip - E_full, axis=-1)) / pk)), -120.0)
+
+        # 在电大尺寸（35 GHz, 117λ）上验证近场二维逐对剪枝实际跳过内区对且误差 < -120 dB
+        feed_hf = ComplexGaussianFeed(35e9, edge_angle_deg=45.0, edge_taper_db=-12.0)
+        exp_hf = build_gbma_expansion(feed_hf, cfg, verbose=False)
+        nf_hf = BatchChouPathakNearFieldSolver(exp_hf.batch_solver)
+        obs_hf = np.stack([np.linspace(0.0, 0.7, 15), np.zeros(15), np.full(15, 1.5)], axis=-1)
+        Ph_full, _, rh_nf = nf_hf.evaluate_envelopes(obs_hf, return_H=False, skip_interior_edge=False)
+        Ph_skip, _, _ = nf_hf.evaluate_envelopes(obs_hf, return_H=False, skip_interior_edge=True)
+        self.assertLess(nf_hf.last_edge_pair_ratio, 0.95)
+        ph_hf = np.exp(-1j * feed_hf.k * rh_nf)
+        Eh_full = np.einsum("mn,mni->ni", ph_hf, Ph_full)
+        Eh_skip = np.einsum("mn,mni->ni", ph_hf, Ph_skip)
+        self.assertLess(float(safe_db(
+            np.max(np.linalg.norm(Eh_skip - Eh_full, axis=-1))
+            / np.max(np.linalg.norm(Eh_full, axis=-1))
+        )), -120.0)
+
+        E_fgb, _, k_auto = compute_fpo_gbma_near_field_cut(exp, obs, scan_coord=xs, n_cheb_nodes=0, return_H=False)
+        self.assertGreaterEqual(k_auto, 18)
+        self.assertLess(float(safe_db(np.max(np.linalg.norm(E_fgb - E_full, axis=-1)) / pk)), -55.0)
+
+        # 2. 2D 可分离 BLAS 插值 vs 2D 全点直算 GBMA（含压缩插值分支与 K>=N 直算回退分支）
+        xg_c = np.linspace(-0.45, 0.45, 15)
+        yg_c = np.linspace(-0.45, 0.45, 15)
+        Xf_c, Yf_c = np.meshgrid(xg_c, yg_c, indexing="ij")
+        obs_2d_c = np.stack([Xf_c.ravel(), Yf_c.ravel(), np.full(xg_c.size * yg_c.size, 1.5)], axis=-1)
+        E2_dir_c, _ = compute_gbma_near_field(exp, obs_2d_c, return_H=False)
+        E2_dir_c = E2_dir_c.reshape(xg_c.size, yg_c.size, 3)
+        E2_fb, _, (kxc, kyc) = compute_fpo_gbma_near_field_2d(
+            exp, xg_c, yg_c, 1.5, nx_cheb=0, ny_cheb=0, return_H=False
+        )
+        pk2_c = float(np.max(np.linalg.norm(E2_dir_c, axis=-1)))
+        self.assertEqual((kxc, kyc), (15, 15))
+        self.assertLess(float(safe_db(np.max(np.linalg.norm(E2_fb - E2_dir_c, axis=-1)) / pk2_c)), -200.0)
+
+        xg = np.linspace(-0.35, 0.35, 31)
+        yg = np.linspace(-0.35, 0.35, 31)
+        Xf, Yf = np.meshgrid(xg, yg, indexing="ij")
+        obs_2d = np.stack([Xf.ravel(), Yf.ravel(), np.full(xg.size * yg.size, 1.5)], axis=-1)
+        E2_dir, _ = compute_gbma_near_field(exp, obs_2d, return_H=False)
+        E2_dir = E2_dir.reshape(xg.size, yg.size, 3)
+        E2_fgb, _, (kx, ky) = compute_fpo_gbma_near_field_2d(
+            exp, xg, yg, 1.5, nx_cheb=0, ny_cheb=0, return_H=False
+        )
+        pk2 = float(np.max(np.linalg.norm(E2_dir, axis=-1)))
+        err_2d = float(safe_db(np.max(np.linalg.norm(E2_fgb - E2_dir, axis=-1)) / pk2))
+        self.assertLess(kx, xg.size)
+        self.assertLess(ky, yg.size)
+        self.assertLess(err_2d, -55.0)
+
+        # 3. 紧凑距离 z=0.8m 启用完整近场 1/(jkR) 核
+        obs_compact = np.stack([np.linspace(0.0, 0.5, 21), np.zeros(21), np.full(21, 0.8)], axis=-1)
+        nr, na = po_mesh_sizes(D, feed.lam, theta_max_deg=60.0, max_step_lam=0.4)
+        pos, norms, weights, _ = generate_parabolic_quadrature(F, D, nr, na, mesh_mode="polar_ring")
+        _, H_inc = feed.fields(pos, np.array([0.0, 0.0, F]), np.array([0.0, 0.0, -1.0]))
+        E_po_c, H_po_c = compute_po_near_field(pos, norms, weights, H_inc, feed.k, obs_compact)
+        E_std, H_std = compute_gbma_near_field(exp, obs_compact, return_H=True, include_nf_term=False)
+        E_nf, H_nf = compute_gbma_near_field(exp, obs_compact, return_H=True, include_nf_term=True)
+        self.assertTrue(np.all(np.isfinite(E_nf)) and np.all(np.isfinite(H_nf)))
+        pk_c = float(np.max(np.linalg.norm(E_po_c, axis=-1)))
+        err_std = float(safe_db(np.max(np.linalg.norm(E_std - E_po_c, axis=-1)) / pk_c))
+        err_nf = float(safe_db(np.max(np.linalg.norm(E_nf - E_po_c, axis=-1)) / pk_c))
+        self.assertLessEqual(err_nf, err_std + 0.1)
+
+    def test_wide_angle_dual_gbma_auto_bandwidth_and_aperture_grid(self):
+        """验证双反宽角 [-5°, 5°] 全自动配置（曲率自适应副面光斑 + 均匀口径网格 + 自动极坐标带宽）对标 GRASP。"""
+        geom = build_cassegrain_geometry(D_main=10.0, f_over_D=0.6, foci_dist_rel=0.5, sub_eccentricity=1.5)
+        feed = ComplexGaussianFeed(15.0e9, edge_angle_deg=geom["theta_s_deg"], edge_taper_db=-12.0)
+        hyp = HyperboloidReflector(
+            geom["a_h"], geom["b_h"], geom["z0_hyp"],
+            geom["rho_sub_max"], geom["z_F2"], geom["z_sub_rim"],
+        )
+
+        # 1. 曲率自适应副面光斑（自动选取约 3.06λ）及单束径向相位剥离近场加速一致性
+        sub_gbma = SubreflectorGBMA(feed, hyp, w_spot_lam=0.0, cone_margin=1.15, reg=1e-6, dual_pol=True)
+        self.assertGreater(sub_gbma.w_spot, 2.8 * feed.lam)
+        self.assertLess(sub_gbma.w_spot, 3.6 * feed.lam)
+
+        rho_t = np.linspace(0.0, 5.0, 48)
+        phi_t = np.linspace(0.0, 2.0 * np.pi, 4, endpoint=False)
+        Rf_t, Pf_t = np.meshgrid(rho_t, phi_t, indexing="ij")
+        Xf_t, Yf_t = Rf_t * np.cos(Pf_t), Rf_t * np.sin(Pf_t)
+        Zf_t = (Xf_t * Xf_t + Yf_t * Yf_t) / (4.0 * geom["F_main"])
+        obs_t = np.stack([Xf_t.ravel(), Yf_t.ravel(), Zf_t.ravel()], axis=-1)
+        _, H_dir_t = sub_gbma.scattered_near_field(obs_t, return_E=False, return_H=True)
+        _, H_pol_t, kb_t = sub_gbma.scattered_near_field_polar(
+            rho_t, phi_t, z_func=lambda x, y: (x * x + y * y) / (4.0 * geom["F_main"]),
+            return_E=False, return_H=True,
+        )
+        self.assertLess(kb_t, rho_t.size)
+        err_sub_pol = float(safe_db(
+            np.max(np.linalg.norm(H_pol_t - H_dir_t, axis=-1))
+            / np.max(np.linalg.norm(H_dir_t, axis=-1))
+        ))
+        self.assertLess(err_sub_pol, -58.0)
+
+        # 2. 标量无矩阵 CSC CG 分支回归验证（小角度快速运行）
+        dual_sc = DualStageGBMAExpansion(
+            sub_gbma, geom, feed,
+            cone_margin=1.15, reg=1e-6,
+            interp_k_rho=0, interp_k_phi=0,
+            main_mode="local_sparse", theta_nyq_deg=2.2,
+            dual_pol=False,
+        )
+        self.assertGreaterEqual(dual_sc.interp_k_rho, 95)
+        self.assertLess(dual_sc.lsq_rel_err, 5e-2)
+
+        # 3. 双极化宽角 [-5°, 5°] 对标 GRASP dual_grasp1.cut
+        ref_path = ROOT / "data" / "grasp_ref" / "dual_grasp1.cut"
+        if not ref_path.exists():
+            self.skipTest("缺少 dual_grasp1.cut 参考文件")
+
+        dual_wa = DualStageGBMAExpansion(
+            sub_gbma, geom, feed,
+            cone_margin=1.15, reg=1e-6,
+            interp_k_rho=0, interp_k_phi=0,
+            main_mode="local_sparse", theta_nyq_deg=5.5,
+            dual_pol=True,
+        )
+        self.assertGreaterEqual(dual_wa.interp_k_rho, 110)
+        self.assertLess(dual_wa.lsq_rel_err, 5e-3)
+
+        ref_cut = load_cut_file(ref_path)[0]
+        theta = np.linspace(-5.0, 5.0, 501)
+        E_far, _, k_ff = compute_fpo_gbma_far_field(dual_wa, theta, 0.0, n_cheb_nodes=0)
+        self.assertGreaterEqual(k_ff, 16)
+        self.assertLess(dual_wa.batch_solver.last_edge_pair_ratio, 0.35)
+        E1, E2 = project_polarization(E_far, theta, 0.0, kind="ludwig3")
+        test_cut = {"theta": theta, "phi": 0.0, "e1": E1, "e2": E2}
+
+        m_core = compare_pattern_cuts(ref_cut, test_cut, component="co", theta_window=(-2.0, 2.0))
+        self.assertLess(abs(m_core["peak_diff_db"]), 0.04)
+        self.assertLess(m_core["max_amp_err_db"], -45.0)
+        self.assertLess(m_core["rms_amp_err_db"], -58.0)
+
+        # 远旁瓣 [3°, 5°] 绝对复场与波段内精度断言
+        e_ref = np.interp(theta, ref_cut["theta"], ref_cut["e1"].real) + 1j * np.interp(
+            theta, ref_cut["theta"], ref_cut["e1"].imag
+        )
+        idx_pk = int(np.argmax(np.abs(e_ref)))
+        ph = np.exp(-1j * np.angle(E1[idx_pk] * np.conj(e_ref[idx_pk])))
+        e_gb = E1 * ph
+        m35 = (np.abs(theta) >= 3.0) & (np.abs(theta) <= 5.0)
+        diff35 = np.abs(e_gb[m35] - e_ref[m35])
+        pk0 = float(np.max(np.abs(e_ref)))
+        bpk35 = float(np.max(np.abs(e_ref[m35])))
+        pk_err35 = float(safe_db(np.max(diff35) / pk0))
+        band_max35 = float(safe_db(np.max(diff35) / bpk35))
+        band_rms35 = float(safe_db(np.sqrt(np.mean(diff35 ** 2)) / bpk35))
+        self.assertLess(pk_err35, -88.0)
+        self.assertLess(band_max35, -28.0)
+        self.assertLess(band_rms35, -35.0)
+
+    def test_astigmatic_abcd_direct_tracking_dual_vs_grasp(self):
+        """验证像散 2×2 Q 矩阵单/批量一致、焦散 Gouy 相位连续、环形焦散无奇异及双反 ABCD 直接追踪对标 GRASP。"""
+        # 1. 一般像散双极化单束 vs 批量 Chou-Pathak 严格一致（< -200 dB）
+        k_test = 2.0 * np.pi * 30e9 / 299792458.0
+        O = np.array([2.5, 1.2, (2.5 ** 2 + 1.2 ** 2) / 24.0])
+        lm = LocalSurfaceModel(F=6.0, D=10.0, ox=0.0, oy=0.0, O=O)
+        Q_astig = np.array([[0.18 - 0.04j, 0.03 - 0.01j], [0.03 - 0.01j, 0.12 - 0.06j]], dtype=np.complex128)
+        Rl = np.stack([lm.xhat, lm.yhat, lm.zhat])
+        d_inc = O - np.array([0.0, 0.0, 6.0])
+        d_inc /= np.linalg.norm(d_inc)
+        bm = gs.GaussianBeam(
+            0.1, 1.0, Rl @ d_inc, Rl @ np.array([0.0, 1.0, 0.0]),
+            k=k_test, H0_complex=1.2 - 0.3j, H0_y_complex=0.25 + 0.4j, Q0_mat=Q_astig,
+        )
+        s_sol = gs.ChouPathakSingle(lm, bm)
+        b_sol = BatchChouPathakSolver([GBBeamEntry(O, 1.0, d_inc, lm, bm, 1.2 - 0.3j, True)], k_test)
+        S_chk, _, _ = spherical_hats(np.linspace(-3.0, 3.0, 21), 25.0)
+        P_s = s_sol.evaluate(S_chk @ Rl.T)["Ps"] @ Rl
+        P_b = b_sol.evaluate_all_beams(S_chk, skip_interior_edge=False)[0]
+        self.assertLess(float(safe_db(np.max(np.abs(P_b - P_s)) / np.max(np.abs(P_s)))), -200.0)
+
+        # 2. 穿越双像散焦散时 Gouy 相位连续无 ±π 跳变
+        Q_focus = np.array([[-0.8 - 0.2j, 0.05j], [0.05j, -0.4 - 0.15j]], dtype=np.complex128)
+        s_vals = np.linspace(0.0, 4.0, 201)
+        amps = np.array([
+            propagate_gaussian_beam_abcd(Q_focus, 1.0, 0.0, float(sv), k_test)[3] * np.exp(1j * k_test * sv)
+            for sv in s_vals
+        ])
+        self.assertLess(float(np.max(np.abs(np.diff(np.unwrap(np.angle(amps)))))), 0.1)
+
+        # 3. 15 GHz 卡塞格伦直接波束追踪（零重展开）对标 GRASP SE 24.0
+        geom = build_cassegrain_geometry(10.0, 0.6, 0.5, 1.5)
+        feed = ComplexGaussianFeed(15.0e9, edge_angle_deg=geom["theta_s_deg"], edge_taper_db=-12.0)
+        abcd = DirectABCDDualGBMA(feed, geom, feed_mode="local", dual_pol=True, sub_truncation="hard")
+        self.assertLess(abcd.deschamps_ray_err, 1e-13)
+
+        ref_path = ROOT / "data" / "grasp_ref" / "dual_grasp1.cut"
+        if ref_path.exists():
+            ref0 = load_cut_file(ref_path)[0]
+            th = np.linspace(-5.0, 5.0, 501)
+            E0, _, _ = compute_fpo_gbma_far_field(abcd, th, 0.0, n_cheb_nodes=0)
+            e1, e2 = project_polarization(E0, th, 0.0, kind="ludwig3")
+            m2 = compare_pattern_cuts(ref0, {"theta": th, "phi": 0.0, "e1": e1, "e2": e2}, "co", (-2.0, 2.0))
+            m5 = compare_pattern_cuts(ref0, {"theta": th, "phi": 0.0, "e1": e1, "e2": e2}, "co", (-5.0, 5.0))
+            self.assertLess(abs(m2["peak_diff_db"]), 0.03)
+            self.assertLess(m2["max_amp_err_db"], -42.0)
+            self.assertLess(m2["rms_amp_err_db"], -50.0)
+            self.assertLess(m5["rms_complex_err_db"], -50.0)
+
+            # 4. 宽波束 farfield / single 模式在轴向环形焦散处无溢出奇异
+            for fm in ("farfield", "single"):
+                ab_w = DirectABCDDualGBMA(feed, geom, feed_mode=fm, dual_pol=True, sub_truncation="hard")
+                Ew, _, _ = compute_fpo_gbma_far_field(ab_w, th, 0.0, n_cheb_nodes=0)
+                self.assertTrue(np.all(np.isfinite(Ew)))
+                self.assertLess(float(np.max(np.linalg.norm(Ew, axis=-1))), 5.0 * float(np.max(np.abs(ref0["e1"]))))
+
+    def test_hex_fft_zero_cg_and_spd_precond_vs_grasp(self):
+        """验证斜六边形 2D-FFT 0-CG 无矩阵展开精度反超基线，以及 SPD 谱预处理器对稀疏 CG 的收敛加速。"""
+        # 1. 验证斜六边形映射与 SPD 预处理器严格 Hermitian 对称正定
+        dx, w_spot = 0.09, 0.10
+        xy = _hex_disk_points(0.8, dx)
+        mapped = hex_xy_to_sheared_ij(xy, dx)
+        self.assertIsNotNone(mapped)
+        M_t = len(xy)
+        rng = np.random.default_rng(7)
+        d_m = 6.0 + 0.05 * np.sum(xy ** 2, axis=1)
+        d00 = 1.0 + 0.5 * rng.random(M_t)
+        d11 = 1.0 + 0.5 * rng.random(M_t)
+        M_op = make_hex_fft_spd_preconditioner(xy, d_m, d00, d11, 1e-5, dx, w_spot, k=300.0)
+        self.assertIsNotNone(M_op)
+        u = rng.standard_normal(2 * M_t) + 1j * rng.standard_normal(2 * M_t)
+        v = rng.standard_normal(2 * M_t) + 1j * rng.standard_normal(2 * M_t)
+        Mu, Mv = M_op.matvec(u), M_op.matvec(v)
+        sym_err = abs(np.vdot(u, Mv) - np.vdot(Mu, v)) / max(abs(np.vdot(u, Mv)), 1e-30)
+        self.assertLess(sym_err, 1e-13)
+        self.assertGreater(float(np.real(np.vdot(u, Mu))), 0.0)
+        self.assertLess(abs(float(np.imag(np.vdot(u, Mu)))), 1e-12 * float(np.real(np.vdot(u, Mu))))
+
+        # 2. 15 GHz 双反 0-CG hex_fft 对标 GRASP SE 24.0 ([-5°, 5°] 全旁瓣)
+        geom = build_cassegrain_geometry(10.0, 0.6, 0.5, 1.5)
+        feed = ComplexGaussianFeed(15.0e9, edge_angle_deg=geom["theta_s_deg"], edge_taper_db=-12.0)
+        hyp = HyperboloidReflector(
+            geom["a_h"], geom["b_h"], geom["z0_hyp"],
+            geom["rho_sub_max"], geom["z_F2"], geom["z_sub_rim"],
+        )
+        sub = SubreflectorGBMA(feed, hyp, w_spot_lam=0.0, cone_margin=1.15, reg=1e-6, dual_pol=True, match_mode="H")
+        dual_fft = DualStageGBMAExpansion(
+            sub, geom, feed,
+            main_mode="hex_fft", theta_nyq_deg=5.5,
+            dual_pol=True, match_mode="H",
+        )
+        self.assertEqual(dual_fft.cg_iters, 0)
+        self.assertLess(dual_fft.lsq_rel_err, 2e-3)
+
+        ref_path = ROOT / "data" / "grasp_ref" / "dual_grasp1.cut"
+        if ref_path.exists():
+            ref0 = load_cut_file(ref_path)[0]
+            th = np.linspace(-5.0, 5.0, 501)
+            E0, _, k_fft = compute_fpo_gbma_far_field(dual_fft, th, 0.0, n_cheb_nodes=0)
+            self.assertGreater(dual_fft.batch_solver.last_n_interior, 0)
+            self.assertGreater(dual_fft.batch_solver.last_k_int, 0)
+            self.assertLess(dual_fft.batch_solver.last_k_int, k_fft)
+            self.assertLess(dual_fft.batch_solver.last_edge_pair_ratio, 0.35)
+            E0_single, _, _ = compute_fpo_gbma_far_field(
+                dual_fft, th, 0.0, n_cheb_nodes=0, split_interior_edge=False
+            )
+            diff_split_db = float(safe_db(np.max(np.abs(E0 - E0_single)) / np.max(np.abs(E0_single))))
+            self.assertLess(diff_split_db, -100.0)
+            e1, e2 = project_polarization(E0, th, 0.0, kind="ludwig3")
+            m5 = compare_pattern_cuts(ref0, {"theta": th, "phi": 0.0, "e1": e1, "e2": e2}, "co", (-5.0, 5.0))
+            self.assertLess(abs(m5["peak_diff_db"]), 0.04)
+            self.assertLess(m5["max_amp_err_db"], -49.0)
+            self.assertLess(m5["rms_complex_err_db"], -64.0)
+
+            Eg = np.interp(th, ref0["theta"], ref0["e1"].real) + 1j * np.interp(th, ref0["theta"], ref0["e1"].imag)
+            m35 = (np.abs(th) >= 3.0) & (np.abs(th) <= 5.0)
+            pk_err35 = float(safe_db(np.max(np.abs(np.abs(e1[m35]) - np.abs(Eg[m35]))) / np.max(np.abs(Eg))))
+            bnd_err35 = float(safe_db(np.max(np.abs(np.abs(e1[m35]) - np.abs(Eg[m35]))) / np.max(np.abs(Eg[m35]))))
+            self.assertLess(pk_err35, -94.0)
+            self.assertLess(bnd_err35, -34.0)
+
+        # 3. 验证 local_sparse 配 SPD 六边形 FFT 预处理器显著减少 CG 步数且结果一致
+        d_jac = DualStageGBMAExpansion(
+            sub, geom, feed, main_mode="local_sparse", theta_nyq_deg=2.2,
+            cg_precond="jacobi", dual_pol=True, match_mode="H",
+        )
+        d_fft = DualStageGBMAExpansion(
+            sub, geom, feed, main_mode="local_sparse", theta_nyq_deg=2.2,
+            cg_precond="hex_fft", dual_pol=True, match_mode="H",
+        )
+        self.assertLess(d_fft.cg_iters, d_jac.cg_iters)
+        th2 = np.linspace(-2.0, 2.0, 101)
+        Ej, _, _ = compute_fpo_gbma_far_field(d_jac, th2, 0.0, n_cheb_nodes=0)
+        Ef, _, _ = compute_fpo_gbma_far_field(d_fft, th2, 0.0, n_cheb_nodes=0)
+        rel_jf = float(safe_db(np.max(np.abs(Ef - Ej)) / np.max(np.abs(Ej))))
+        self.assertLess(rel_jf, -60.0)
+
+    def test_virtual_aux_hex_fft_and_shaped_ray_shift_vs_po(self):
+        """验证通用曲面 Weingarten 批量求解器、虚拟等圆辅助面 0-CG FFT（平面/抛物面）及赋形面零重展开射线推进。"""
+        # 1. 通用曲面批量求解器 vs 解析抛物面求解器（机器精度 < -200 dB）
+        par = ParabolicReflector(F=6.0, D=10.0)
+        rng = np.random.default_rng(11)
+        xt = rng.uniform(-4.2, 4.2, 32)
+        yt = rng.uniform(-4.2, 4.2, 32)
+        O_c = np.column_stack([xt, yt, par.z(xt, yt)])
+        d_c = O_c - par.focus()[None, :]
+        d_c /= np.linalg.norm(d_c, axis=-1, keepdims=True)
+        eh_c = np.broadcast_to(np.array([[0.0, 1.0, 0.0]]), (len(xt), 3)).copy()
+        L_c = np.full(len(xt), 6.0)
+        b_c = np.full(len(xt), 2.0)
+        H0_c = rng.standard_normal(len(xt)) + 1j * rng.standard_normal(len(xt))
+        H0y_c = 0.25 * (rng.standard_normal(len(xt)) + 1j * rng.standard_normal(len(xt)))
+        k_15 = 2.0 * np.pi * 15e9 / 299792458.0
+        bs_p = BatchChouPathakSolver.from_parabolic_arrays(6.0, 10.0, 0.0, 0.0, O_c, d_c, eh_c, L_c, b_c, H0_c, k_15, H0_y_arr=H0y_c)
+        bs_g = BatchChouPathakSolver.from_general_surface_arrays(par, O_c, d_c, eh_c, L_c, b_c, H0_c, k_15, H0_y_arr=H0y_c)
+        S_c, _, _ = spherical_hats(np.linspace(-3.0, 3.0, 19), 23.0)
+        Pp = bs_p.evaluate_all_beams(S_c)
+        Pg = bs_g.evaluate_all_beams(S_c)
+        self.assertLess(float(safe_db(np.max(np.abs(Pg - Pp)) / np.max(np.abs(Pp)))), -200.0)
+
+        # 2. 虚拟平面 (aux_type='plane') 0-CG FFT -> 弯曲抛物面解析推进 vs 精确 PO（< -70 dB）
+        k_30 = 2.0 * np.pi * 30e9 / 299792458.0
+        b_inc = 0.5 * k_30 * (0.25 ** 2)
+        refl_p = ParabolicReflector(F=4.0, D=1.2)
+
+        def collimated_H(pts):
+            x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+            zi = -z
+            qz = 1.0 / (zi + 1j * b_inc)
+            amp = (1j * b_inc) * qz * np.exp(-1j * k_30 * (zi + 0.5 * qz * (x * x + y * y)))
+            H = np.zeros((len(pts), 3), dtype=np.complex128)
+            H[:, 1] = amp
+            H[:, 2] = (qz * y) * amp
+            return H
+
+        aux_pl = VirtualAuxHexFFTExpansion(
+            k=k_30, aperture_radius=0.6, field_eval_fn=collimated_H,
+            aux_type="plane", beam_dir_sign=-1.0, w_spot=0.055, spacing_ratio=0.90,
+            pol_ref_fn=lambda dirs: np.broadcast_to(np.array([[0.0, 1.0, 0.0]]), dirs.shape),
+            dual_pol=True,
+        )
+        prop_p = aux_pl.propagate_to_surface(refl_p)
+        th_p = np.linspace(-10.0, 10.0, 101)
+        Ep_gb, _, _ = compute_fpo_gbma_far_field(prop_p, th_p, 0.0, n_cheb_nodes=0)
+        e1p_gb, _ = project_polarization(Ep_gb, th_p, 0.0, kind="ludwig3")
+        pos_p, nrm_p, w_p, _ = generate_parabolic_quadrature(4.0, 1.2, 80, 96, mesh_mode="polar_ring")
+        fpo_p = build_fpo_subdomains(pos_p, nrm_p, w_p, collimated_H(pos_p), k_30, 1.2, n_sub=6)
+        Ep_po, _, _ = compute_fpo_far_field(fpo_p, th_p, 0.0)
+        e1p_po, _ = project_polarization(Ep_po, th_p, 0.0, kind="ludwig3")
+        mp = compare_pattern_cuts(
+            {"theta": th_p, "phi": 0.0, "e1": e1p_po, "e2": np.zeros_like(e1p_po)},
+            {"theta": th_p, "phi": 0.0, "e1": e1p_gb, "e2": np.zeros_like(e1p_gb)},
+            "co", (-10.0, 10.0),
+        )
+        self.assertLess(abs(mp["peak_diff_db"]), 0.01)
+        self.assertLess(mp["max_amp_err_db"], -70.0)
+        self.assertLess(mp["rms_complex_err_db"], -70.0)
+
+        # 3. 15 GHz 双反虚拟抛物面冻结展开 -> 2D 非轴对称 Zernike 赋形主面（零重展开）vs 精确两级 FPO
+        geom = build_cassegrain_geometry(10.0, 0.6, 0.5, 1.5)
+        feed = ComplexGaussianFeed(15.0e9, edge_angle_deg=geom["theta_s_deg"], edge_taper_db=-12.0)
+        lam, k = float(feed.lam), float(feed.k)
+        hyp = HyperboloidReflector(
+            geom["a_h"], geom["b_h"], geom["z0_hyp"],
+            geom["rho_sub_max"], geom["z_F2"], geom["z_sub_rim"],
+        )
+        sub = SubreflectorGBMA(feed, hyp, w_spot_lam=0.0, cone_margin=1.15, reg=1e-6, dual_pol=True, match_mode="H")
+        aux_dual = VirtualAuxHexFFTExpansion.from_subreflector_gbma(sub, geom, feed, theta_nyq_deg=3.5, dual_pol=True)
+
+        shaped_refl = ShapedParabolicReflector(
+            F=geom["F_main"], D=geom["D_main"],
+            zernike_terms=[(2, 0, 0.40 * lam), (2, 2, 0.60 * lam), (4, 0, -0.35 * lam)],
+            perturb_fn=lambda x, y: (
+                np.full_like(x, 2.5 * lam),
+                np.zeros_like(x), np.zeros_like(x), np.zeros_like(x), np.zeros_like(x), np.zeros_like(x),
+            ),
+        )
+        shaped_gb = aux_dual.propagate_to_surface(shaped_refl)
+        self.assertGreater(shaped_gb.max_abs_ds, 2.5 * lam)
+        self.assertLess(shaped_gb.max_ds_over_zR, 0.05)
+
+        th_s = np.linspace(-2.0, 2.0, 121)
+        E_gb0, _, _ = compute_fpo_gbma_far_field(shaped_gb, th_s, 0.0, n_cheb_nodes=0)
+        E_gb90, _, _ = compute_fpo_gbma_far_field(shaped_gb, th_s, 90.0, n_cheb_nodes=0)
+        e1_gb0, _ = project_polarization(E_gb0, th_s, 0.0, kind="ludwig3")
+        e1_gb90, _ = project_polarization(E_gb90, th_s, 90.0, kind="ludwig3")
+
+        # 精确两级数值 PO（在赋形主面重新计算副面近场与主面远场）
+        pos_sub, norm_sub, w_sub, _, _ = generate_hyperboloid_quadrature(
+            geom["a_h"], geom["b_h"], geom["z0_hyp"], geom["rho_sub_max"], po1=60, po2=144
+        )
+        _, H_inc_sub = feed.fields(pos_sub, np.array([0.0, 0.0, geom["z_F2"]]), np.array([0.0, 0.0, 1.0]))
+        fpo_sub = build_fpo_subdomains(pos_sub, norm_sub, w_sub, H_inc_sub, k, geom["D_sub"], n_sub=8)
+        x_gl, w_gl = np.polynomial.legendre.leggauss(180)
+        r_nodes = 0.5 * shaped_refl.a * (x_gl + 1.0)
+        wr = 0.5 * shaped_refl.a * w_gl
+        phis = np.linspace(0.0, 2.0 * np.pi, 144, endpoint=False)
+        R, P = np.meshgrid(r_nodes, phis, indexing="ij")
+        WR, _ = np.meshgrid(wr, phis, indexing="ij")
+        pos_sh, norm_sh, jac_sh = shaped_refl.surface_frame_global((R * np.cos(P)).ravel(), (R * np.sin(P)).ravel())
+        w_sh = (R.ravel() * WR.ravel() * (2.0 * np.pi / 144)) * jac_sh
+        _, H_inc_sh, _ = compute_fpo_near_field_polar(
+            fpo_sub, pos_sh, z_func=lambda x, y: shaped_refl.z(x, y),
+            a_max=shaped_refl.a, k_rho=0, k_phi=0, return_E=False, return_H=True,
+        )
+        fpo_sh = build_fpo_subdomains(pos_sh, norm_sh, w_sh, H_inc_sh, k, geom["D_main"], n_sub=8)
+        E_po0, _, _ = compute_fpo_far_field(fpo_sh, th_s, 0.0)
+        E_po90, _, _ = compute_fpo_far_field(fpo_sh, th_s, 90.0)
+        e1_po0, _ = project_polarization(E_po0, th_s, 0.0, kind="ludwig3")
+        e1_po90, _ = project_polarization(E_po90, th_s, 90.0, kind="ludwig3")
+
+        for e_po, e_gb in [(e1_po0, e1_gb0), (e1_po90, e1_gb90)]:
+            ms = compare_pattern_cuts(
+                {"theta": th_s, "phi": 0.0, "e1": e_po, "e2": np.zeros_like(e_po)},
+                {"theta": th_s, "phi": 0.0, "e1": e_gb, "e2": np.zeros_like(e_gb)},
+                "co", (-2.0, 2.0),
+            )
+            self.assertLess(abs(ms["peak_diff_db"]), 0.05)
+            self.assertLess(ms["max_amp_err_db"], -40.0)
+            self.assertLess(ms["rms_complex_err_db"], -48.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

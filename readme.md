@@ -1,42 +1,68 @@
-# pogbma-geminni — 反射面天线 FPO / GBMA / SBR 快速电磁计算工程
+# pogbma-geminni — 毫米波单/多反射面天线 FPO / GBMA / SBR 快速电磁计算工程
 
-面向电大尺寸单/双反射面天线的 Python 快速高频仿真与赋形优化前置工程，严格遵循 **TICRA GRASP** 场归一化约定（$\text{watt}^{1/2}$，馈源总辐射功率为 $4\pi\text{ W}$），已完成与 **TICRA GRASP SE 24.0** 的基准对标。
+面向电大尺寸毫米波单/多反射面天线的 Python 快速高频仿真与优化框架，严格遵循 **TICRA GRASP** 场归一化约定（$\text{watt}^{1/2}$，馈源总辐射功率为 $4\pi\text{ W}$），已完成与 **TICRA GRASP SE 24.0** 的基准对标。
 
-## 1. 工程定位与全局约定
+> **工程文档导航**：
+> - 架构重构与核心底座：[docs/ARCHITECTURE_REFACTOR.md](docs/ARCHITECTURE_REFACTOR.md)
+> - 双极化矢量高斯波束展开：[docs/DUAL_POL_VECTOR_GBMA.md](docs/DUAL_POL_VECTOR_GBMA.md)
+> - 宽角远旁瓣精度与近场 GBMA 性能优化：[docs/WIDE_ANGLE_AND_NEARFIELD_GBMA.md](docs/WIDE_ANGLE_AND_NEARFIELD_GBMA.md)
+> - PO 网格自动收敛、同心环 FFT 近场 FPO 与 `Full-GBMA` V2 总结：[docs/FPO_AUTOCONV_AND_FULL_GBMA_V2.md](docs/FPO_AUTOCONV_AND_FULL_GBMA_V2.md)
 
-- **物理单位与约定**：远场与近场均采用 TICRA 规范；Ludwig-3 极化投影（`ticra_field.py`）；输出标准 GRASP `.cut` 文件。
-- **当前计算范围**：聚焦单/双反射面 **PO / FPO（快速物理光学）**、**GBMA（高斯波束分析法）**、**FPO-GBMA 混合法** 与 **SBR（GO-PO）** 的精度与速度对比；**双反射面当前暂不引入 PTD 边缘绕射项**，也不含副面遮挡。
-- **兼容性**：保留原有单反射面脚本 `c.py`、`gbma.py`、`gb_single.py`、`ticra_field.py` 的接口约定（注：`c.py` 中引用的 `po_solver.py` 和 `aperture_solver.py` 属于外部未同步模块）。
+## 1. 目录结构
 
-## 2. 模块清单与职责
+```text
+pogbma-geminni/
+├── pyproject.toml                  # Python 包配置（src 布局）
+├── src/pogbma/
+│   ├── core/                       # ticra_field / coordinates / feed_csp / surface
+│   ├── mesh/                       # quadrature（GRASP 面积型极坐标求积与 PTD 边缘）
+│   ├── solvers/
+│   │   ├── po/                     # PO / FPO / 近场 FPO / PO 自动收敛 / PTD / 孔径场法
+│   │   ├── gbma/                   # 馈源展开 / 单束 / 远场 / 近场 / 双级级联
+│   │   └── sbr/                    # 双反 SBR (GO-PO)
+│   └── viz/                        # cut_compare（统一绘图与 GRASP 误差报表）
+├── scripts/                        # 实验运行与绘图入口
+├── tests/                          # unittest 物理自检与回归测试套件
+├── data/grasp_ref/                 # GRASP 基准参考 .cut 文件
+├── outputs/                        # 仿真 .cut 输出与对比图
+└── docs/                           # 架构说明与参考论文 PDF
+```
 
-| 文件 | 状态 | 核心职责 |
-| :--- | :---: | :--- |
-| `ticra_field.py` | 基础 | 光速 `C0`、Ludwig-3/球面/圆极化投影 `project_polarization`、`safe_db`、`.cut` 读写 |
-| `feed_csp.py` | 基础 | 复源点高斯馈源 `ComplexGaussianFeed`（功率严格归一化至 $4\pi\text{ W}$） |
-| `fpo_solver.py` | 基础 | 远场 FPO 子域划分 `build_fpo_subdomains` 与 Chebyshev 远场插值 `compute_fpo_far_field` |
-| `gb_single.py` / `gbma.py` | 基础 | 局部二次曲面模型 `LocalSurfaceModel`、单/批量 Chou-Pathak 远场 GBMA 求解器 |
-| `mesh_parabolic.py` | 已升级 | 抛物面极坐标求积升级为 GRASP 面积型全局 Gauss-Legendre（$u=(\rho/a)^2$）+ 对称环向采样 + 内环 `+16` 常数安全余量 |
-| `gb_farfield.py` | 已修复 | 频率自适应光斑 `w_scale=1.25`、固定间距 `dtheta_factor=0.78`、移除冗余倾斜因子，消除 50 GHz 旁瓣误差与峰偏 |
-| `fpo_nearfield.py` | 新增 | GRASP §4.2.1.2 完整近场核（含 $1/(jkR)$ 项）、`compute_spillover`、直接近场 PO、1D/2D/极坐标 2D 近场 FPO |
-| `gbma_nearfield.py` | 新增 | Chou 1997/2001 有限距离近场 GBMA 求解器 `BatchChouPathakNearFieldSolver` 与近场 FPO-GBMA |
-| `gbma_dual.py` | 新增 | 凸双曲面 `HyperboloidReflector` / `LocalHyperboloidModel`、第一级局域窄光斑副面 `SubreflectorGBMA`、第二级虚源复展开 `DualStageGBMAExpansion` |
-| `dual_reflector_main.py` | 新增 | 15 GHz 卡塞格伦双反射面主入口：串联 `Dual-FPO`、`Dual-FPO-GBMA`、`Full-GBMA`，含自适应网格、Spillover、离网自检与 `.cut` 导出 |
-| `sbr_dual.py` | 新增 | 双反射面 SBR（副面 3D 曲面 GO 射线追踪 + Deschamps 散度因子 + 主面 FPO）及三方法对比绘图脚本 |
-| `run_nearfield_demo.py` | 新增 | 12 GHz / 50 GHz 近场（$z=1.5\text{ m}$）1D 切面与 2D 平面 PO/FPO/GBMA 验证入口 |
+## 2. 快速运行
+
+无需预先安装，在项目根目录直接运行即可：
+
+```powershell
+# 1. 运行自动化物理自检与回归测试（34 项）
+python -m unittest discover -s tests -v
+
+# 2. 双反射面 Dual-FPO / Full-GBMA 求解与 GRASP 自动对标
+python scripts/run_dual_reflector.py
+
+# 3. 方向图绘图与 GRASP 定量误差报表
+python scripts/plot_cuts.py --mode dual --no-show
+
+# 4. 其他实验入口
+python scripts/run_single_reflector.py
+python scripts/run_single_fpo_ptd.py
+python scripts/run_nearfield_demo.py
+python scripts/run_sbr_comparison.py
+```
 
 ## 3. 核心算法路线与关键技术决策
 
-1. **极坐标 2D 近场 FPO（副面 $\to$ 主面级联）**
-   - 依据 [Bucci & Franceschetti (1987)](https://www.semanticscholar.org/paper/23abd00a11b7d693f5f5acc2ba96b262c02a0d5b) 空间带宽理论与 [Letrou & Boag (2006)](https://usncursi.org/archive/aps-ursi/2006/papers/1192.pdf) 双反射面 FPO 思路，在主面极坐标下采用「径向 Chebyshev + 环向周期三角插值」重构副面散射近场，相对直接近场 PO 误差达 **$-88.9\text{ dB}$**。
-   - 双反射面主面径向网格需同时解析远场扫描角与副面边缘绕射波纹，采用自适应公式 `main_po1 = ceil(margin * auto_m_po1 + round(7.5 * (D_sub/lam) * sin(theta_m)))`（默认 `po_safety_margin = 1.25`）。
+1. **极坐标 2D 近场 FPO 与 GRASP 风格 PO 网格自动收敛（`auto_converge.py`）**
+   - 在主面极坐标下采用「一次性粗包络缓存（`prepare_fpo_near_field_polar`）+ 同心圆环批量径向 Chebyshev + 环向 1D-FFT / 闭式 Dirichlet 核（`eval_fpo_near_field_polar`）」重构副面散射近场，支持正馈与偏馈目标口径。
+   - 默认启用 **GRASP §4.2.1.3.2 风格解耦 PO 网格自动收敛**（`po_auto_converge=True, po_field_accuracy_db=-80.0`，先固定起步 `po1` 消除方位混叠收敛 `po2`，再独立收敛径向 `po1` 与交叉复核），彻底取代特定双反手写波纹经验公式，统一适用于正馈/偏馈、单反/双反/多反、Zernike 赋形与离焦系统。
+   - 在 15 GHz 双反基准下，`-80 dB` 自动收敛自动选中副面 `41×133`（`3,940` 点，4 次试算）与主面 `69×151`（`7,436` 点，4 次试算，因全局 Gauss-Legendre 谱精度较 GRASP 的 `295×150 = 29,257` 点少 **3.9×**），全链路 **`4.51 s`**（较单线程 GRASP SE `9.23 s` 快 **2.05×**），Spillover `0.923293` 6 位严格一致，$[-2^\circ, 2^\circ]$ 最大/复场 RMS 差达 **$-113.55 / -118.46\text{ dB}$**，$[-5^\circ, 5^\circ]$ 达 **$-84.58 / -102.10\text{ dB}$**（调至 `-100 dB` 时主面 `79×185 = 10,239` 点即达 `-104.67 / -117.82 dB`）。
 2. **双级全 GBMA（`Full-GBMA`）**
-   - **第一级（副面）**：卡塞格伦副面焦距远大于口径且凸曲率大，若将束腰放在馈源 $F_2$ 会因衍射下限导致光斑过大并引发三次曲率相位误差。现采用**局域窄光斑 + 匹配球面波前曲率**策略：$Q^i(0)=1/d_m - j\,2/(k w_{\text{spot}}^2)$（`w_spot_lam=4.0`），兼顾窄光斑与精确波前曲率。
-   - **第二级（主面）**：先叠加第一级副面高斯波束，剥离虚焦点 $F_1$ 的球面波相位 $e^{-jkr_{F1}}/(kr_{F1})$ 后做极坐标粗网格插值（`interp_k_rho=56, interp_k_phi=12`），再用 Hermitian 正定正规方程做主面复最小二乘 GB 展开（`main_w_scale=1.25`），全程零数值面元积分。
-3. **SBR（GO-PO）定位**
-   - 副面用通用 3D 曲面 GO（Deschamps / Kouyoumjian-Pathak 波前曲率矩阵，双曲面上与解析虚焦点距离 $r_1$ 吻合至 $1.2\times 10^{-15}\text{ m}$），主面用 FPO。速度极快（13 ms），但因忽略副面有限口径边缘绕射，系统性丢失主面径向菲涅尔波纹与约 $5.3\text{ dB}$ 边缘滚降。
-4. **论文理论表述边界（GBMA vs Gabor）**
-   - 经典临界采样 Gabor（$\Delta x\Delta k_x=2\pi$）在 $L^2$ 完备但受 Balian–Low 定理制约数值病态，工程需过采样形成超完备框架；GBMA 借助主波前光滑先验将 4D 相空间降维为 2D 过采样非正交展开。**论文中 Gabor 仅在绪论作背景对比，正文不展开、不推 Gabor 闭式解**，重点呈现 Chou & Pathak 局部曲面闭式框架及本工程在自适应束腰、双反级联与赋形上的改进。
+   - **第一级（副面）**：采用**曲率自适应局域窄光斑 + 匹配球面波前曲率**策略 $Q^i(0)=1/d_m - j\,2/(k w_{\text{spot}}^2)$、外延支撑光环与物理测试域解耦（`test_margin=1.02` + 贴边锁定环）的切向电流 $\mathbf{J}$ 双极化零拷贝 `zherk` + Cholesky 展开（拟合残差 `3.04e-5`），以及默认启用的**无极点半平面条件高斯高阶近场闭式解（`Zero-Pole HP-HO-NF`）**（含指数死区剪枝与 $-80\text{ dB}$ 幅值门控），兼顾副面边缘绕射波纹、交叉极化与 $C^\infty$ 径向包络光滑性。
+   - **第二级（主面）**：叠加第一级副面波束、剥离虚焦点 $F_1$ 球面相位后按副面衍射带宽与**自适应方位 FFT 带宽检验（`k_phi=8 -> 16` 自动升级）**选定极坐标插值网格；主面晶格间距按**零经验常数闭式泊松求和公式** $\sin\theta_{\text{nyq,req}} = \frac{\sqrt{3}}{2}\frac{\sin\theta_{\text{geo,max}}}{1 - \frac{3\alpha^2}{4\pi^2}\ln(1/\varepsilon_{\text{tol}})}$ 封顶（大扫角跨栅瓣区自动切换重叠比 $\alpha=0.80$ 将周期栅瓣压至 $-179\text{ dB}$，扫至 $20^\circ$ 仍锁定 `~9,900` 束、跨栅瓣 $[10^\circ,15^\circ]$ 误差 $< -125\text{ dB}$），经 0-CG 斜六边形 2D-FFT 去卷积 + **1 步 6 邻域精确差分核曲面缺陷修正（$\Delta A = A_{\text{3D}} - A_{\text{2D}}$）**（`~85 ms`）与双通道 1D-NUFFT 远场合成（`~410 ms`），全链路 **`1.33 s`** 下对标 GRASP 达 `-0.0011 dB` 峰偏、**`-78.02 / -90.39 dB`**（$[-5^\circ, 5^\circ]$ 最大/复场 RMS）及 $\phi=45^\circ$ CX **`+0.025 dB / -54.83 dB`**。
+3. **带符号主曲率、3D 坐标系与统一高阶闭式解（`HO-CP97`）**
+   - `LocalQuadraticSurface` 与批量 GBMA 远/近场求解器均采用带符号主曲率 $(\kappa_1, \kappa_2)$，统一支持抛物面、双曲面、椭球面、**平面折叠镜（$\kappa=0$）**及 Zernike 赋形面；配合 `CoordinateFrame` 支持 GRASP 风格 3D 刚体位姿。
+   - 新增可选统一高阶闭式解 `HO-CP97`（`higher_order=True`，含局部 3/4 阶曲面、Helmholtz/Paraxial 波前演化、无支割离焦 Faddeeva 非微扰四次重整化与阻尼三次鞍点）及常驻 **Cauchy Stokes 护栏**（杜绝高长宽比椭圆边缘束反鞍点爆炸），在 50 GHz 强赋形 Zernike 少束反射面上相对原版 CP97 提升 `+8.9 ~ +12.7 dB`，单束极限宽波束提升 `+10.7 ~ +24.0 dB`，且默认 `higher_order=False` 路径保持零开销。
+4. **SBR（GO-PO）定位**
+   - 副面用 3D 曲面 GO（Deschamps 散度因子），主面用 FPO。速度极快（13 ms），但因忽略副面边缘绕射，系统性丢失主面菲涅尔波纹与约 $5.3\text{ dB}$ 边缘滚降。
 
 ## 4. 已验证的基准数据
 
@@ -50,29 +76,28 @@
 | 50 GHz | $166.8\lambda$ | 301 | 53.318 | -0.0035 | -54.0 | -74.9 |
 | 60 GHz | $200.1\lambda$ | 367 | 54.902 | -0.0022 | -55.7 | -77.6 |
 
-### 4.2 卡塞格伦双反射面综合对比（15 GHz, $D=10\text{ m}, F/D=0.6, 2c/F=0.5, e=1.5, D_{\text{sub}}=43.2\lambda$）
+### 4.2 卡塞格伦双反射面综合对比（15 GHz, $D=10\text{ m}=500\lambda, F/D=0.6, 2c/F=0.5, e=1.5, D_{\text{sub}}=43.2\lambda$）
 
-测试范围：$\phi=0^\circ,\ \theta\in[-2^\circ, 2^\circ]$（401 点）；GRASP 基准为 TICRA GRASP SE 24.0 单线程运行结果。
+测试基准：TICRA GRASP SE 24.0（`data/grasp_ref/dual_grasp1.cut`，$\phi=0^\circ$）。
 
-| 方法 | 耗时 | 主瓣增益 (dBi) | 峰值偏差 | 最大误差 | RMS 误差 | 主面截获功率 / Spillover |
+| 方法 | 耗时 | 主瓣增益 (dBi) | 峰值偏差 | $[-2^\circ, 2^\circ]$ 最大幅差 | $[-2^\circ, 2^\circ]$ RMS 幅差 | 主面截获功率 / Spillover |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **GRASP SE 24.0** | 9.29 s（3 切面） | — | — | 基准 | 基准 | `0.923292` (0.3466 dB) |
-| **Dual-FPO** | 9.30 s | **62.77** | 基准 | 与 GRASP $[3^\circ, 4.8^\circ]$ 差 $\le 0.008\text{ dB}$ | — | `0.923295` (0.3466 dB) |
-| **Full-GBMA** | **1.26 s** | **62.80** | **+0.029 dB** | **-41.32 dB** | **-52.21 dB** | — |
+| **GRASP SE 24.0** | 9.23 s（单线程，3 切面） | 62.770 | 基准 | 基准 | 基准 | `0.923293` (0.3466 dB) |
+| **Dual-FPO（默认 `-80 dB` 自动收敛 + 环 FFT）** | **4.51 s**（副 `41×133` / 主 `69×151` = 7,436 点） | **62.770** | **+0.0000 dB** | **-113.55 dB** | **-121.81 dB**（$[-5^\circ,5^\circ]$ `-84.58 / -106.00 dB`；`-100 dB` 档 `-104.67 / -117.82 dB`） | `0.923293` (0.3466 dB) |
+| **Dual-FPO-GBMA** | — | **62.773** | **+0.0034 dB** | **-55.32 dB** | **-66.12 dB** | — |
+| **Full-GBMA（`HP-HO-NF` + 自适应 $k_\phi$ + `hex_fft` 1步曲面修正 + 双通道 NUFFT，默认）** | **1.51 s** | **62.769** | **-0.0011 dB** | **-78.02 dB** | **-88.94 dB**（$[-5^\circ,5^\circ]$ `-92.83 dB` / 复RMS `-90.39 dB`，$\phi=45^\circ$ CX `+0.025 dB / -54.8 dB`） | — |
+| **ABCD-GBMA（直接追踪，零重展开）** | **0.83 s（235 束）** | **62.783** | **+0.0135 dB** | **-46.57 dB** | **-53.21 dB**（注：强照射小副面下旁瓣偏低 1–5 dB，适低溢漏镜） | — |
 | **SBR (GO-PO)** | **0.013 s**（精简） | **63.01** | **+0.241 dB** | **-27.60 dB** | **-41.74 dB** | `0.934252` (0.2954 dB) |
 
-- **关键旁瓣表现**：SL#6–8（$0.81^\circ\text{–}1.09^\circ$）处存在副面绕射引起的菲涅尔凹陷，Full-GBMA 准确复现（误差 $0.00\text{–}0.75\text{ dB}$），而 SBR 因忽略副面衍射出现 $+2.38\text{–}2.88\text{ dB}$ 系统性偏高（主面入射场 $H$ 的 RMS 误差达 10.10%）。
+## 5. 关键避坑记录（修改时切勿回退）
 
-## 5. 关键避坑记录（接手修改时切勿回退）
-
-1. **禁止将 GBMA 束腰钉死在 `w_rel=0.25`**：50 GHz 时会导致四次近轴相位滞后，必须保持频率自适应 `w = clip(w_scale * sqrt(4*df/k), ...)`，且不要在 `Psi_mat` 中乘额外的 `0.5*(1+cos_gamma)` 倾斜因子。
-2. **极坐标近场 FPO 环向节点数 `k_phi` 不可硬编码偏小**：先前 `k_phi=28` 在 $\phi=0^\circ$（恰为粗节点）隐藏了混叠误差，离网角 $\phi=23^\circ$ 才暴露。现已由 `2*(oversample * k * R_sub * sin(theta_max) + 6)` 自动决定，校验精度时必须测离网方位角。
-3. **抛物面极坐标内环方位点数保留 `+16` 常数余量**：不能把安全余量乘以 `rq/a` 缩放掉，否则 $[3^\circ, 5^\circ]$ 远旁瓣会出现 $-70\text{ dB}$ 级环向混叠本底。
-4. **副面 GBMA 不能在单波束层面直接做极坐标插值**：副面边缘绕射中心偏移会导致单波束插值需要 $>720$ 点；必须先叠加全部副面波束、再统一剥离虚焦点 $F_1$ 球面波相位后插值。
-5. **多反射面复杂度认识**：多级 PO 是按反射面数量 $K$ 逐层串联计算，复杂度为 $O((K-1)f^4)$（线性随面数增加，非指数维数灾难），GBMA 的核心优势在于将单级 $O(f^4)$ 降至准解析级数求和，频段越高、迭代赋形次数越多，加速越显著。
+1. **禁止将 GBMA 束腰钉死在 `w_rel=0.25`**：高频（如 50 GHz）会导致四次近轴相位滞后，必须保持频率自适应 `w = clip(w_scale * sqrt(4*df/k), ...)`，且不要在 `Psi_mat` 中乘额外 `0.5*(1+cos_gamma)` 倾斜因子。
+2. **极坐标近场 FPO 环向节点数 `k_phi` 不可硬编码偏小**：需由带宽公式自动决定，校验精度时必须测试离网方位角（如 $\phi=23^\circ$）。
+3. **极坐标内环方位点数保留 `+12`（4 倍对齐）常数余量**：不可完全置零按 `rq/a` 缩放，否则副面/主面中心内环（$r \to 0$）会出现方位混叠导致 Spillover 偏差及 $-48\text{ dB}$ 级误差本底。
+4. **副面 GBMA 不能在单波束层面直接做极坐标插值**：必须先叠加全部副面波束、统一剥离相心球面相位后再插值。
+5. **多反射面复杂度认识**：多级 PO 逐层串联复杂度为 $O((K-1)f^4)$，GBMA 的核心优势在于将单级 $O(f^4)$ 降至准解析级数求和，毫米波频段越高、面数与优化迭代越多，加速比越显著。
 
 ## 6. 下一步扩展路线
 
-1. **偏馈卡塞格伦（Mizuguchi 条件）**：在 `HyperboloidReflector` 与 `DualStageGBMAExpansion` 中引入副面刚体倾角 $\beta$、倾斜主面虚源轴 `zf_hat`，并将极坐标插值环向节点 `full_gbma_interp_k_phi` 提高至 `24–32`。
-2. **反射面赋形与多保真度优化**：将 `LocalSurfaceModel` 由曲率半径 $(R_1, R_2)$ 推广为带符号主曲率 $(\kappa_1, \kappa_2)$（支持 Zernike / 修正 Jacobi 多项式自由曲面及局域二次曲面最小二乘拟合），构建 **Full-GBMA 快速寻优 + Dual-FPO 精确复核** 的波束赋形闭环。
-3. **工程细节**：在 `ticra_field.py` 中可选支持将 CO 与 CX 合并写入单个 GRASP `.cut` 文件，减少 I/O 文件数。
+1. **通用多反射面 GBMA 级联（$K \ge 2$）**：基于 `CoordinateFrame` 与 `ReflectorSurface` 构建通用多级流水线，支持偏馈双反（Mizuguchi 条件）、三反/四反毫米波准光波束波导（BWG）及无理想虚焦点场景。
+2. **毫米波赋形与多保真度优化**：在 `LocalQuadraticSurface` 上接入 Zernike / 修正 Jacobi 自由曲面，构建 **Full-GBMA 快速寻优 + Dual-FPO / GRASP 复核** 闭环。
