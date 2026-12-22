@@ -23,6 +23,23 @@ from scipy.fft import next_fast_len as _fft_next_fast_len
 from scipy.spatial import cKDTree
 
 
+def hex_disk_points(radius: float, dx: float) -> np.ndarray:
+    """在圆盘 |r| <= radius 内生成间距为 dx 的均匀六边形晶格点 (M, 2)。"""
+    dy = float(dx) * np.sqrt(3.0) * 0.5
+    ny = int(np.ceil(float(radius) / dy)) + 1
+    nx = int(np.ceil(float(radius) / float(dx))) + 2
+    pts = []
+    r2_lim = (float(radius) + 1e-12) ** 2
+    for j in range(-ny, ny + 1):
+        y = j * dy
+        x_shift = 0.5 * float(dx) if (j & 1) else 0.0
+        xs = np.arange(-nx, nx + 1, dtype=float) * float(dx) + x_shift
+        m = (xs * xs + y * y) <= r2_lim
+        if np.any(m):
+            pts.append(np.column_stack([xs[m], np.full(int(np.sum(m)), y)]))
+    return np.vstack(pts) if pts else np.zeros((1, 2), dtype=float)
+
+
 def hex_xy_to_sheared_ij(
     xy: np.ndarray,
     dx: float,

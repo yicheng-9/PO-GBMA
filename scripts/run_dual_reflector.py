@@ -37,6 +37,7 @@ from pogbma.solvers.po.auto_converge import (
     auto_converge_main_reflector_po,
 )
 from pogbma.solvers.gbma.farfield import compute_fpo_gbma_far_field
+from pogbma.solvers.gbma.farfield_2d import compute_fpo_gbma_far_field_cuts
 from pogbma.solvers.gbma.dual_stage import (
     build_cassegrain_geometry,
     subreflector_spatial_bandwidth_deg,
@@ -54,7 +55,7 @@ class DualReflectorConfig:
     run_fpo: bool = True
     run_fpo_gbma: bool = False
     run_full_gbma: bool = True
-    run_abcd_gbma: bool = True
+    run_abcd_gbma: bool = False
 
     # ---- 双反射面几何与电参数 ----
     freq: float = 15.0e9
@@ -67,7 +68,7 @@ class DualReflectorConfig:
     pol_type: str = "ludwig3"
 
     # ---- 远场扫描与输出切面 ----
-    theta_scan_deg: tuple = (-0.0, 15.0, 1501)
+    theta_scan_deg: tuple = (-5.0, 5.0, 1001)
     phi_list: tuple = (0.0,)
     save_cut: bool = True
     save_combined_cut: bool = False
@@ -110,7 +111,7 @@ class DualReflectorConfig:
     gbma_n_beams_min: int = 75
     gbma_reg: float = 1e-6
     gbma_main_mode: str = "hex_fft"  # "hex_fft" (0-CG 2D-FFT去卷积) | "local_sparse" (稀疏CG) | "farfield"
-    gbma_fft_defect_corr: bool = True
+    gbma_fft_defect_corr: bool = False
     gbma_dual_pol: bool = True
     gbma_match_mode: str = "H"
     gbma_theta_nyq_deg: float = 0.0
@@ -404,26 +405,45 @@ def run_dual_analysis(cfg: DualReflectorConfig):
         k_used = 0
         max_rel = 0.0
         combined_cuts = []
-        for phi in cfg.phi_list:
-            phi = float(phi)
-            E_far, H_far, k_used = compute_fpo_gbma_far_field(
-                dual_gb, theta_scan, phi, n_cheb_nodes=cfg.fpo_gbma_cheb_nodes
+        if len(cfg.phi_list) >= 12 and int(cfg.fpo_gbma_cheb_nodes) <= 0:
+            cuts_map, cut_info = compute_fpo_gbma_far_field_cuts(
+                dual_gb, theta_scan, cfg.phi_list, mode="auto",
             )
-            res = _summarize_cut(
-                "Full-GBMA", phi, theta_scan, E_far, H_far,
-                cfg.pol_type, "Dual_Full_GBMA", cfg.save_cut, cfg.out_dir,
-            )
-            combined_cuts.append({"theta": theta_scan, "phi": phi, "e1": res[1], "e2": res[2]})
-            if phi in fpo_results:
-                E_ref = fpo_results[phi][0]
-                rel = np.max(np.abs(E_far - E_ref)) / np.max(np.abs(E_ref))
-                max_rel = max(max_rel, float(rel))
+            k_used = cut_info.get("K_edge_2d", (0, 0))[0] if cut_info.get("mode") == "2d" else cut_info.get("K_1d", 0)
+            for phi in cfg.phi_list:
+                phi = float(phi)
+                E_far, H_far = cuts_map[phi]
+                res = _summarize_cut(
+                    "Full-GBMA", phi, theta_scan, E_far, H_far,
+                    cfg.pol_type, "Dual_Full_GBMA", cfg.save_cut, cfg.out_dir,
+                )
+                combined_cuts.append({"theta": theta_scan, "phi": phi, "e1": res[1], "e2": res[2]})
+                if phi in fpo_results:
+                    E_ref = fpo_results[phi][0]
+                    rel = np.max(np.abs(E_far - E_ref)) / np.max(np.abs(E_ref))
+                    max_rel = max(max_rel, float(rel))
+        else:
+            for phi in cfg.phi_list:
+                phi = float(phi)
+                E_far, H_far, k_used = compute_fpo_gbma_far_field(
+                    dual_gb, theta_scan, phi, n_cheb_nodes=cfg.fpo_gbma_cheb_nodes
+                )
+                res = _summarize_cut(
+                    "Full-GBMA", phi, theta_scan, E_far, H_far,
+                    cfg.pol_type, "Dual_Full_GBMA", cfg.save_cut, cfg.out_dir,
+                )
+                combined_cuts.append({"theta": theta_scan, "phi": phi, "e1": res[1], "e2": res[2]})
+                if phi in fpo_results:
+                    E_ref = fpo_results[phi][0]
+                    rel = np.max(np.abs(E_far - E_ref)) / np.max(np.abs(E_ref))
+                    max_rel = max(max_rel, float(rel))
         if cfg.save_combined_cut:
             save_combined_cut_file(cfg.out_dir / "Dual_Full_GBMA_combined.cut", combined_cuts)
         dt_ff = time.perf_counter() - t2
         bs = dual_gb.batch_solver
         if getattr(bs, "last_n_interior", 0) > 0:
-            k_tag = (f"K_int={bs.last_k_int}×{bs.last_n_interior} / "
+            lr_tag = f" [LR r={bs.last_int_rank}]" if getattr(bs, "last_int_lowrank", False) else ""
+            k_tag = (f"K_int={bs.last_k_int}×{bs.last_n_interior}{lr_tag} / "
                      f"K_edge={k_used}×{bs.M - bs.last_n_interior}, N={len(theta_scan)}")
         else:
             k_tag = f"K={k_used}/{len(theta_scan)}"

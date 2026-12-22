@@ -194,9 +194,16 @@ class SubreflectorGBMA:
         )
 
         if float(w_spot_lam) <= 0.0:
-            # 平衡副面高阶曲率偏差与旁轴衍射偏差的最优光斑半径：
+            # 平衡副面高阶曲率偏差与旁轴衍射偏差的最优光斑半径（兼容凸双曲面、凹椭球面与任意光滑副面）：
             # 启用半平面高阶近场修正 (HP-HO-NF) 后四阶曲率误差已解析消除，可用略宽光斑减少波束数并提升拟合精度
-            R_sub = float((hyp_refl.b_h ** 2) / max(hyp_refl.a_h, 1e-12))
+            if hasattr(hyp_refl, "b_h") and hasattr(hyp_refl, "a_h"):
+                R_sub = float((hyp_refl.b_h ** 2) / max(hyp_refl.a_h, 1e-12))
+            elif hasattr(hyp_refl, "b_e") and hasattr(hyp_refl, "a_e"):
+                R_sub = float((hyp_refl.b_e ** 2) / max(hyp_refl.a_e, 1e-12))
+            else:
+                lm_c = hyp_refl.local_model(hyp_refl.center())
+                k_eff = max(abs(lm_c.kappa1), abs(lm_c.kappa2), 1e-6)
+                R_sub = float(1.0 / k_eff)
             if self.higher_order:
                 w_opt_lam = float(np.clip(0.74 * ((R_sub / self.lam) ** 0.375), 3.2, 5.5))
             else:
@@ -227,8 +234,8 @@ class SubreflectorGBMA:
         if use_rim_test:
             n_rim = max(36, int(np.ceil(2.0 * np.pi * hyp_refl.a / max(0.5 * self.w_spot * spacing_ratio, 1e-6))))
             ang_r = np.linspace(0.0, 2.0 * np.pi, n_rim, endpoint=False)
-            xr = (0.998 * hyp_refl.a) * np.cos(ang_r)
-            yr = (0.998 * hyp_refl.a) * np.sin(ang_r)
+            xr = hyp_refl.ox + (0.998 * hyp_refl.a) * np.cos(ang_r)
+            yr = hyp_refl.oy + (0.998 * hyp_refl.a) * np.sin(ang_r)
             pts_rim, _, _ = hyp_refl.surface_frame_global(xr, yr)
             pts_test = np.vstack([pts_test, pts_rim])
             d_rim = pts_rim - self.W[None, :]
@@ -342,6 +349,8 @@ class SubreflectorGBMA:
         skip_interior_edge: bool = True,
         include_nf_term: bool = False,
         k_rho_beam: int = 0,
+        offset_x: float = 0.0,
+        offset_y: float = 0.0,
     ):
         """单束径向相位剥离近场 FPO-GBMA：将副面近场加速 3–5× 重建到目标极坐标 (rho_grid × phi_grid) 曲面网格。
 
@@ -349,11 +358,12 @@ class SubreflectorGBMA:
         exp(-j k r_m) 后的慢变包络仅具有单束光斑带宽（w_spot ≈ 3λ，约 24 节点），只需在极少径向粗节点
         求值 Chou-Pathak 边缘绕射，再经 BLAS 重心插值叠加精确相位即可无损重建（< -65 dB）。
         """
+        ox, oy = float(offset_x), float(offset_y)
         rho_f = np.asarray(rho_grid, dtype=float)
         phi_f = np.asarray(phi_grid, dtype=float)
         kr, kp = rho_f.size, phi_f.size
         Rf, Pf = np.meshgrid(rho_f, phi_f, indexing="ij")
-        Xf, Yf = Rf * np.cos(Pf), Rf * np.sin(Pf)
+        Xf, Yf = ox + Rf * np.cos(Pf), oy + Rf * np.sin(Pf)
         Zf = z_func(Xf, Yf)
         obs_full = np.stack([Xf.ravel(), Yf.ravel(), Zf.ravel()], axis=-1)
 
@@ -362,7 +372,7 @@ class SubreflectorGBMA:
         r_min, r_max = float(np.min(rho_f)), float(np.max(rho_f))
         if int(k_rho_beam) <= 0:
             r_mid = 0.5 * (r_min + r_max)
-            p_mid = np.array([r_mid, 0.0, float(z_func(r_mid, 0.0))], dtype=float)
+            p_mid = np.array([ox + r_mid, oy, float(z_func(ox + r_mid, oy))], dtype=float)
             dist_typ = max(float(np.mean(np.linalg.norm(p_mid[None, :] - O_sub, axis=1))), self.w_spot)
             w_eff = float(np.max(self.nf_solver.bs.w_beam)) if M_sub > 0 else self.w_spot
             n_nyq_b = (self.k * (1.35 * w_eff) / np.pi) * min(2.0, (r_max - r_min) / dist_typ)
@@ -380,7 +390,7 @@ class SubreflectorGBMA:
 
         rho_b, W_rb = _chebyshev_barycentric_matrix(rho_f, r_min, r_max, kb)
         Rb, Pb = np.meshgrid(rho_b, phi_f, indexing="ij")
-        Xb, Yb = Rb * np.cos(Pb), Rb * np.sin(Pb)
+        Xb, Yb = ox + Rb * np.cos(Pb), oy + Rb * np.sin(Pb)
         Zb = z_func(Xb, Yb)
         obs_b = np.stack([Xb.ravel(), Yb.ravel(), Zb.ravel()], axis=-1)
 
@@ -552,7 +562,7 @@ class DualStageGBMAExpansion:
                  fft_keep_halo: float = 2.0,
                  fft_pad_width: float = 2.0,
                  fft_reg: float = 1e-4,
-                 fft_defect_corr: bool = True,
+                 fft_defect_corr: bool = False,
                  dual_pol: bool = True,
                  match_mode: str = "H",
                  higher_order: bool = False):

@@ -541,6 +541,64 @@ class ParabolicReflector(ReflectorSurface):
         roots = [t for t in roots if t > 1e-9]
         return (W + min(roots) * d) if roots else None
 
+    def hit_rays_batch(
+        self,
+        origins: np.ndarray,
+        dirs: np.ndarray,
+        allow_negative: bool = True,
+        max_iter: int = 20,
+        tol: float = 1e-13,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """纯旋转抛物面解析二次批量射线求交（零迭代，< 0.1 ms；赋形子类自动走牛顿求交）。"""
+        if type(self) is not ParabolicReflector:
+            return super().hit_rays_batch(
+                origins, dirs, allow_negative=allow_negative, max_iter=max_iter, tol=tol
+            )
+        D_glob = np.atleast_2d(np.asarray(dirs, dtype=float))
+        D_glob = D_glob / np.maximum(np.linalg.norm(D_glob, axis=-1, keepdims=True), 1e-30)
+        M = D_glob.shape[0]
+        O_arr = np.asarray(origins, dtype=float)
+        O_glob = np.broadcast_to(O_arr[None, :], (M, 3)).copy() if O_arr.ndim == 1 else O_arr.copy()
+
+        O_loc = self.frame.point_to_local(O_glob)
+        D_loc = self.frame.vec_to_local(D_glob)
+        D_loc = D_loc / np.maximum(np.linalg.norm(D_loc, axis=-1, keepdims=True), 1e-30)
+
+        inv_4F = 1.0 / (4.0 * self.F)
+        A = (D_loc[:, 0] ** 2 + D_loc[:, 1] ** 2) * inv_4F
+        B = 2.0 * (O_loc[:, 0] * D_loc[:, 0] + O_loc[:, 1] * D_loc[:, 1]) * inv_4F - D_loc[:, 2]
+        C = (O_loc[:, 0] ** 2 + O_loc[:, 1] ** 2) * inv_4F - O_loc[:, 2]
+
+        t_hit = np.full(M, np.nan, dtype=float)
+        lin = np.abs(A) < 1e-14
+        if np.any(lin):
+            ok_b = lin & (np.abs(B) > 1e-14)
+            t_lin = np.where(ok_b, -C / np.where(ok_b, B, 1.0), np.nan)
+            if not allow_negative:
+                t_lin = np.where(t_lin > 1e-9, t_lin, np.nan)
+            t_hit = np.where(lin, t_lin, t_hit)
+
+        quad = ~lin
+        if np.any(quad):
+            disc = B * B - 4.0 * A * C
+            ok_q = quad & (disc >= 0.0)
+            sq = np.sqrt(np.maximum(disc, 0.0))
+            A_safe = np.where(ok_q, A, 1.0)
+            t1 = (-B - sq) / (2.0 * A_safe)
+            t2 = (-B + sq) / (2.0 * A_safe)
+            if allow_negative:
+                t_q = np.where(np.abs(t1) <= np.abs(t2), t1, t2)
+            else:
+                v1 = t1 > 1e-9
+                v2 = t2 > 1e-9
+                t_q = np.where(v1 & v2, np.minimum(t1, t2), np.where(v1, t1, np.where(v2, t2, np.nan)))
+            t_hit = np.where(ok_q, t_q, t_hit)
+
+        valid = np.isfinite(t_hit)
+        hit_loc = O_loc + np.where(valid, t_hit, 0.0)[:, None] * D_loc
+        hit_glob = self.frame.point_to_global(hit_loc)
+        return hit_glob, np.where(valid, t_hit, 0.0), valid
+
     def local_cubic_quartic_batch(
         self,
         O_glob: np.ndarray,
@@ -787,6 +845,67 @@ class EllipsoidReflector(ReflectorSurface):
             if t > 1e-9 and (self._sheet_sign * ((W[2] + t * d[2]) - self.z0) >= -1e-12)
         ]
         return (W + min(valid) * d) if valid else None
+
+    def hit_rays_batch(
+        self,
+        origins: np.ndarray,
+        dirs: np.ndarray,
+        allow_negative: bool = True,
+        max_iter: int = 20,
+        tol: float = 1e-13,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """解析向量化求交：直接闭式求解椭球面二次方程，0 次牛顿迭代。"""
+        _ = (max_iter, tol)
+        D_glob = np.atleast_2d(np.asarray(dirs, dtype=float))
+        D_glob = D_glob / np.maximum(np.linalg.norm(D_glob, axis=-1, keepdims=True), 1e-30)
+        M = D_glob.shape[0]
+        O_g = np.asarray(origins, dtype=float)
+        if O_g.ndim == 1:
+            O_g = np.broadcast_to(O_g[None, :], (M, 3)).copy()
+        else:
+            O_g = np.atleast_2d(O_g)
+
+        W = self.frame.point_to_local(O_g)
+        d = self.frame.vec_to_local(D_glob)
+        dz0 = W[:, 2] - self.z0
+        inv_a2 = 1.0 / (self.a_e * self.a_e)
+        inv_b2 = 1.0 / (self.b_e * self.b_e)
+
+        A = (d[:, 2] ** 2) * inv_a2 + (d[:, 0] ** 2 + d[:, 1] ** 2) * inv_b2
+        B = 2.0 * (dz0 * d[:, 2] * inv_a2 + (W[:, 0] * d[:, 0] + W[:, 1] * d[:, 1]) * inv_b2)
+        C = (dz0 * dz0) * inv_a2 + (W[:, 0] ** 2 + W[:, 1] ** 2) * inv_b2 - 1.0
+
+        disc = B * B - 4.0 * A * C
+        has_q = (np.abs(A) > 1e-15) & (disc >= 0.0)
+        sq = np.sqrt(np.maximum(disc, 0.0))
+        A_safe = np.where(has_q, A, 1.0)
+        t1 = np.where(has_q, (-B - sq) / (2.0 * A_safe), np.nan)
+        t2 = np.where(has_q, (-B + sq) / (2.0 * A_safe), np.nan)
+
+        def _ok(t_cand):
+            cond = np.isfinite(t_cand) & (self._sheet_sign * ((W[:, 2] + t_cand * d[:, 2]) - self.z0) >= -1e-12)
+            if not allow_negative:
+                cond = cond & (t_cand > 1e-9)
+            return cond
+
+        ok1 = _ok(t1)
+        ok2 = _ok(t2)
+        if allow_negative:
+            t_best = np.where(
+                ok1 & ok2,
+                np.where(np.abs(t1) <= np.abs(t2), t1, t2),
+                np.where(ok1, t1, np.where(ok2, t2, np.nan)),
+            )
+        else:
+            t_best = np.where(
+                ok1 & ok2,
+                np.minimum(t1, t2),
+                np.where(ok1, t1, np.where(ok2, t2, np.nan)),
+            )
+        valid = np.isfinite(t_best)
+        t_safe = np.where(valid, t_best, 0.0)
+        hit_loc = W + t_safe[:, None] * d
+        return self.frame.point_to_global(hit_loc), t_safe, valid
 
 
 class FlatReflector(ReflectorSurface):

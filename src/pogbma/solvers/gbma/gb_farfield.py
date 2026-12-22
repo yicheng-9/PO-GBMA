@@ -8,6 +8,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
+import scipy.linalg as sla
 
 
 def _normalize(v: np.ndarray) -> np.ndarray:
@@ -225,19 +226,27 @@ def decompose_feed_farfield(
     F_target = feed_far_amplitude(feed, theta_test)
 
     if reg > 0.0:
-        scale = np.linalg.norm(Psi_mat) / np.sqrt(max(Psi_mat.size, 1))
-        A_aug = np.vstack([Psi_mat, np.sqrt(reg) * scale * np.eye(M_all)])
-        b_aug = np.concatenate([F_target, np.zeros(M_all)])
+        scale = float(np.linalg.norm(Psi_mat) / np.sqrt(max(Psi_mat.size, 1)))
+        gram = Psi_mat.T @ Psi_mat
+        gram.flat[:: M_all + 1] += float(reg) * (scale * scale)
+        rhs = Psi_mat.T @ F_target
+        try:
+            c_fac, lower = sla.cho_factor(gram, lower=True, check_finite=False)
+            c_far_all = sla.cho_solve((c_fac, lower), rhs, check_finite=False)
+        except sla.LinAlgError:
+            c_far_all = np.linalg.solve(gram, rhs)
     else:
-        A_aug, b_aug = Psi_mat, F_target
-
-    c_far_all, *_ = np.linalg.lstsq(A_aug, b_aug, rcond=None)
+        c_far_all, *_ = np.linalg.lstsq(Psi_mat, F_target, rcond=None)
     lsq_rel = float(
         np.linalg.norm(Psi_mat @ c_far_all - F_target)
         / max(np.linalg.norm(F_target), 1e-30)
     )
 
-    keep = [i for i, d in enumerate(dirs_glob) if reflector.hit_ray(W, d) is not None]
+    if hasattr(reflector, "hit_rays_batch"):
+        _, _, valid_mask = reflector.hit_rays_batch(W, dirs_glob, allow_negative=False)
+        keep = np.where(valid_mask)[0]
+    else:
+        keep = [i for i, d in enumerate(dirs_glob) if reflector.hit_ray(W, d) is not None]
     dirs_kept = dirs_glob[keep]
     c_far_kept = c_far_all[keep]
     _, e_h_beams, _ = feed_far_polarization(feed, dirs_kept, zf_hat)

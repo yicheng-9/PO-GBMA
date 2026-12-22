@@ -29,11 +29,16 @@ from pogbma.solvers.gbma.farfield import (
     BatchChouPathakSolver,
     GBBeamEntry,
     FarFieldGBExpansion,
+    HexFFTSingleGBExpansion,
     SingleBeamExpansion,
     VectorSurfaceGBExpansion,
     build_gbma_expansion,
     compute_gbma_far_field,
     compute_fpo_gbma_far_field,
+)
+from pogbma.solvers.gbma.farfield_2d import (
+    compute_fpo_gbma_far_field_2d,
+    compute_fpo_gbma_far_field_cuts,
 )
 from pogbma.solvers.gbma.vector_expand import (
     build_beam_pol_basis,
@@ -96,11 +101,14 @@ __all__ = [
     "BatchChouPathakSolver",
     "GBBeamEntry",
     "FarFieldGBExpansion",
+    "HexFFTSingleGBExpansion",
     "SingleBeamExpansion",
     "VectorSurfaceGBExpansion",
     "build_gbma_expansion",
     "compute_gbma_far_field",
     "compute_fpo_gbma_far_field",
+    "compute_fpo_gbma_far_field_2d",
+    "compute_fpo_gbma_far_field_cuts",
     "build_beam_pol_basis",
     "hex_xy_to_sheared_ij",
     "build_hex_gaussian_fft_kernel",

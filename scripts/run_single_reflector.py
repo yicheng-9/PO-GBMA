@@ -64,12 +64,15 @@ class AntennaConfig:
     fpo_min_nodes: int = 10
 
     # ---- Chou-Pathak 高斯波束法 (GBMA & FPO-GBMA) 设置 ----
-    gbma_beam_mode: str = "multi"
+    gbma_beam_mode: str = "hex_fft"  # "hex_fft" (0-CG 2D-FFT 双极化) | "multi" (Chou 2001) | "single" | "auto"
     gbma_w_rel: float = 0.25
     gbma_cone_margin: float = 1.15
     gbma_n_beams_min: int | None = 55
     gbma_reg: float = 1e-8
-    fpo_gbma_cheb_nodes: int = 28
+    gbma_hex_w_scale: float = 0.58
+    gbma_hex_spacing_ratio: float = 0.85
+    gbma_dual_pol: bool = True
+    fpo_gbma_cheb_nodes: int = 0     # 0 表示按扫描跨度与光斑尺度自适应确定 Chebyshev 节点数
 
     # ---- 孔径场法设置 ----
     aperture_samples_per_lambda: float = 2.0
@@ -164,6 +167,7 @@ def run_analysis(cfg: AntennaConfig):
             )
         print(f"[PO] 远场积分耗时 {time.perf_counter() - t0:.3f} s")
 
+    fpo_results = {}
     if cfg.run_fpo:
         t0 = time.perf_counter()
         fpo_data = build_fpo_subdomains(
@@ -182,7 +186,7 @@ def run_analysis(cfg: AntennaConfig):
                 oversample=cfg.fpo_oversample, min_nodes=cfg.fpo_min_nodes,
                 use_neumaier=cfg.use_neumaier,
             )
-            _summarize_cut(
+            fpo_results[phi] = _summarize_cut(
                 "FPO", phi, theta_scan, E_far, H_far,
                 cfg.pol_type, "FPO", cfg.save_cut, cfg.out_dir,
             )
@@ -222,12 +226,13 @@ def run_analysis(cfg: AntennaConfig):
         print(header)
         k_used = 0
         max_rel_gb = 0.0
+        fgb_results = {}
         for phi in cfg.phi_list:
             phi = float(phi)
             E_far, H_far, k_used = compute_fpo_gbma_far_field(
                 gb_exp, theta_scan, phi, n_cheb_nodes=cfg.fpo_gbma_cheb_nodes,
             )
-            _summarize_cut(
+            fgb_results[phi] = _summarize_cut(
                 "FPO-GBMA", phi, theta_scan, E_far, H_far,
                 cfg.pol_type, "FPO_GBMA", cfg.save_cut, cfg.out_dir,
             )
@@ -241,6 +246,21 @@ def run_analysis(cfg: AntennaConfig):
         if gbma_results:
             msg += f", 相对直接 GBMA 最大误差 {max_rel_gb:.2e} = {20*np.log10(max(max_rel_gb,1e-30)):.1f} dB"
         print(msg + ")")
+        ref_map = po_results if po_results else fpo_results
+        if ref_map:
+            ref_lbl = "PO" if po_results else "FPO"
+            for phi in cfg.phi_list:
+                phi = float(phi)
+                if phi in ref_map:
+                    _, e1_r, e2_r = ref_map[phi]
+                    _, e1_g, e2_g = fgb_results[phi]
+                    pk_r = max(float(np.max(np.abs(e1_r))), 1e-30)
+                    pk_bias = float(20.0 * np.log10(max(float(np.max(np.abs(e1_g))), 1e-30) / pk_r))
+                    co_max = float(20.0 * np.log10(np.max(np.abs(e1_g - e1_r)) / pk_r + 1e-30))
+                    co_rms = float(20.0 * np.log10(np.sqrt(np.mean(np.abs(e1_g - e1_r) ** 2)) / pk_r + 1e-30))
+                    cx_max = float(20.0 * np.log10(np.max(np.abs(e2_g - e2_r)) / pk_r + 1e-30))
+                    print(f"           [对标 {ref_lbl} φ={phi:g}°] 峰偏={pk_bias:+.4f} dB, "
+                          f"CO 最大/RMS={co_max:.1f}/{co_rms:.1f} dB, CX 最大={cx_max:.1f} dB")
 
     if cfg.run_aperture:
         t0 = time.perf_counter()

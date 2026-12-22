@@ -11,7 +11,7 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from pogbma.core.feed_csp import ComplexGaussianFeed
-from pogbma.core.surface import FlatReflector
+from pogbma.core.surface import FlatReflector, ParabolicReflector
 from pogbma.core.ticra_field import project_polarization, safe_db, spherical_hats
 from pogbma.mesh.quadrature import po_mesh_sizes, generate_parabolic_quadrature
 from pogbma.solvers.po.po_solver import compute_po_far_field
@@ -21,10 +21,12 @@ from pogbma.solvers.gbma import gb_single as gs
 from pogbma.solvers.gbma.farfield import (
     GBBeamEntry,
     BatchChouPathakSolver,
+    HexFFTSingleGBExpansion,
     build_gbma_expansion,
     compute_gbma_far_field,
     compute_fpo_gbma_far_field,
 )
+from pogbma.solvers.gbma.farfield_2d import compute_fpo_gbma_far_field_2d
 
 
 class TestSingleReflectorGBMA(unittest.TestCase):
@@ -149,6 +151,79 @@ class TestSingleReflectorGBMA(unittest.TestCase):
         E_dft_o, _ = compute_aperture_far_field(ap_off, feed.k, th, 37.0, method="dft")
         err_off_db = float(safe_db(np.max(np.abs(E_fft_o - E_dft_o)) / np.max(np.abs(E_dft_o))))
         self.assertLess(err_off_db, -95.0)
+
+    def test_hex_fft_single_reflector_offset_co_cx_and_2d(self):
+        """验证单反 0-CG 斜六边形 2D-FFT 双极化展开在 12 GHz 偏馈上的 CO/CX 跃升及 2D 斜六边形闭环。"""
+        freq = 12e9
+        D, F, ox = 1.0, 0.6, 0.5
+        refl = ParabolicReflector(F, D, ox, 0.0)
+        W = refl.focus()
+        ax = refl.center() - W
+        ax /= np.linalg.norm(ax)
+        feed = ComplexGaussianFeed(freq, edge_angle_deg=45.0, edge_taper_db=-12.0, pol_angle_deg=0.0)
+        th = np.linspace(0.0, 45.0, 181)
+
+        nr, na = po_mesh_sizes(D, feed.lam, theta_max_deg=45.0, max_step_lam=0.5)
+        pos, norms, weights, _ = generate_parabolic_quadrature(F, D, nr, na, offset_x=ox, quad_order=7)
+        _, H_inc = feed.fields(pos, W, ax)
+        E_po0, _ = compute_po_far_field(pos, norms, weights, H_inc, feed.k, th, 0.0)
+        E_po90, _ = compute_po_far_field(pos, norms, weights, H_inc, feed.k, th, 90.0)
+        co_r0, _ = project_polarization(E_po0, th, 0.0)
+        co_r90, cx_r90 = project_polarization(E_po90, th, 90.0)
+        pk = float(np.max(np.abs(co_r0)))
+
+        # 通过 build_gbma_expansion(..., gbma_beam_mode="hex_fft") 构建
+        cfg = SimpleNamespace(
+            F=F, D=D, offset_x=ox, offset_y=0.0,
+            gbma_beam_mode="hex_fft", gbma_dual_pol=True,
+        )
+        exp_hex = build_gbma_expansion(feed, cfg, verbose=False)
+        self.assertIsInstance(exp_hex, HexFFTSingleGBExpansion)
+        self.assertGreater(exp_hex.dx_eff, 0.0)
+
+        E0, _, _ = compute_fpo_gbma_far_field(exp_hex, th, 0.0)
+        E90, _, _ = compute_fpo_gbma_far_field(exp_hex, th, 90.0)
+        co_0, _ = project_polarization(E0, th, 0.0)
+        co_90, cx_90 = project_polarization(E90, th, 90.0)
+
+        pk_bias = abs(float(safe_db(np.max(np.abs(co_0)))) - float(safe_db(pk)))
+        err_co0 = float(safe_db(np.max(np.abs(co_0 - co_r0)) / pk))
+        err_co90 = float(safe_db(np.max(np.abs(co_90 - co_r90)) / pk))
+        err_cx90 = float(safe_db(np.max(np.abs(cx_90 - cx_r90)) / pk))
+        wide_m = th >= 5.0
+        err_wide = float(safe_db(np.max(np.abs(co_0[wide_m] - co_r0[wide_m])) / pk))
+
+        self.assertLess(pk_bias, 0.05)
+        self.assertLess(err_co0, -40.0)
+        self.assertLess(err_co90, -40.0)
+        self.assertLess(err_cx90, -58.0)
+        self.assertLess(err_wide, -70.0)
+
+        # 验证单反 0-CG 斜六边形展开无缝对接 Stage 3 居中斜六边形 2D-FFT 立体方向图
+        E2d, _, U, V, info2d = compute_fpo_gbma_far_field_2d(exp_hex, theta_max_deg=10.0, n_u=41, n_v=41)
+        self.assertEqual(info2d["backend"], "sheared_hex_2d_fft")
+        th_u = np.rad2deg(np.arcsin(U[:, 20]))
+        E_1d_u, _, _ = compute_fpo_gbma_far_field(exp_hex, th_u, 0.0)
+        err_2d_db = float(safe_db(np.max(np.abs(E2d[:, 20] - E_1d_u)) / np.max(np.abs(E_1d_u))))
+        self.assertLess(err_2d_db, -85.0)
+
+        # 验证椭圆/强交叉极化自定义复矢量馈源（field_fn）下双极化同时精确匹配 PO 的 CO 与 CX
+        feed_cx = ComplexGaussianFeed(freq, edge_angle_deg=45.0, edge_taper_db=-12.0, pol_angle_deg=90.0)
+
+        def _ellip_H(pts):
+            _, h1 = feed.fields(pts, W, ax)
+            _, h2 = feed_cx.fields(pts, W, ax)
+            return h1 + 0.35j * h2
+
+        H_ell_po = _ellip_H(pos)
+        E_po_ell, _ = compute_po_far_field(pos, norms, weights, H_ell_po, feed.k, th[:61], 0.0)
+        exp_ell = HexFFTSingleGBExpansion(feed, refl, field_fn=_ellip_H, verbose=False).build()
+        E_gb_ell, _, _ = compute_fpo_gbma_far_field(exp_ell, th[:61], 0.0)
+        co_pe, cx_pe = project_polarization(E_po_ell, th[:61], 0.0)
+        co_ge, cx_ge = project_polarization(E_gb_ell, th[:61], 0.0)
+        pk_e = float(np.max(np.abs(co_pe)))
+        self.assertLess(float(safe_db(np.max(np.abs(co_ge - co_pe)) / pk_e)), -40.0)
+        self.assertLess(float(safe_db(np.max(np.abs(cx_ge - cx_pe)) / pk_e)), -45.0)
 
 
 if __name__ == "__main__":
