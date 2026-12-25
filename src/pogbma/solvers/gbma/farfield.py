@@ -7,6 +7,7 @@
   Chebyshev 节点数，显式传入正整数时与旧行为完全一致。
 """
 from __future__ import annotations
+import threading
 import time
 import numpy as np
 from scipy.linalg import qr as _scipy_qr
@@ -94,16 +95,15 @@ def _adaptive_axial_order(alpha: float, eta: float, tol: float = 3e-6, max_order
     if a <= 1e-12 or e <= 0.0:
         return 1
     p_min = 1 if a <= 0.5 else max(2, int(np.ceil(1.36 * a)))
+    # 亚太赫兹宽角扫描下 alpha 可超过 20 rad，上界自动随 p_min 扩展防静默截断，同时递推比值免阶乘溢出
+    eff_max = max(int(max_order), p_min + 24)
     half_a = 0.5 * a
-    term = 4.0 * e
-    fact = 1.0
-    pow_ha = 1.0
-    for p in range(1, max_order + 1):
-        pow_ha *= half_a
-        fact *= float(p)
-        if p >= p_min and (term * pow_ha / fact) <= tol:
+    bound = 4.0 * e
+    for p in range(1, eff_max + 1):
+        bound *= half_a / float(p)
+        if p >= p_min and bound <= tol:
             return p
-    return max_order
+    return eff_max
 
 
 def _cross3(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -773,7 +773,7 @@ class BatchChouPathakSolver:
         self.last_int_lowrank = False
         self.last_int_rank = 0
         self._int_poly_cache: dict = {}
-        self._pol_mode_override: str = "actual"
+        self._tls = threading.local()
         self.higher_order = False
         self.ho_amp_lap = False
         self.ho_beam_model = "helmholtz"
@@ -922,7 +922,7 @@ class BatchChouPathakSolver:
                    scale_factor: np.ndarray | None = None,
                    pol_mode: str | None = None) -> np.ndarray:
         """仅在 P 个活动对 (m_idx) 上计算远场局部被积函数幅度 F_bar(x, y)（分量级零 3D 临时数组优化）。"""
-        pm = self._pol_mode_override if pol_mode is None else pol_mode
+        pm = getattr(self._tls, "pol_mode_override", "actual") if pol_mode is None else pol_mode
         k1 = self.kappa1[m_idx, 0]
         k2 = self.kappa2[m_idx, 0]
         C_p = self.C[m_idx]
@@ -1233,8 +1233,8 @@ class BatchChouPathakSolver:
             Pr = np.where(np.isfinite(pr_raw), pr_raw, 0.0)
 
         if use_ho:
-            prev_pm = self._pol_mode_override
-            self._pol_mode_override = pol_mode
+            prev_pm = getattr(self._tls, "pol_mode_override", "actual")
+            self._tls.pol_mode_override = pol_mode
             try:
                 Pr, *_ = compute_ho_reflection_batch(
                     self, Sl, a0, a1, cc, b0, b1, xs, ys, fs, fs0,
@@ -1242,7 +1242,7 @@ class BatchChouPathakSolver:
                     b_idx=idx_sub, include_amp_lap=self.ho_amp_lap,
                 )
             finally:
-                self._pol_mode_override = prev_pm
+                self._tls.pol_mode_override = prev_pm
 
         return np.matmul(Pr, Rl_s)
 

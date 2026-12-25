@@ -176,18 +176,24 @@ def compute_fpo_near_field_cut(fpo_data: dict, obs_points: np.ndarray,
         dist_typ = max(float(np.linalg.norm(r_mid - subs[len(subs) // 2]["r_m"])), max_r)
         delta_ang = min(2.0, (t_max - t_min) / dist_typ)
         n_nyquist = (k * max_r / np.pi) * delta_ang
-        K = max(int(min_nodes), int(np.ceil(oversample * n_nyquist)) + 8)
-        K = min(K, N)
+        K_req = max(int(min_nodes), int(np.ceil(oversample * n_nyquist)) + 8)
     else:
-        K = min(int(n_nodes), N)
+        K_req = int(n_nodes)
 
-    t_coarse, W_interp = _chebyshev_barycentric_matrix(t_fine, t_min, t_max, K)
-    order = np.argsort(t_fine)
-    t_sorted = t_fine[order]
-    obs_sorted = obs[order]
-    obs_coarse = np.column_stack([
-        np.interp(t_coarse, t_sorted, obs_sorted[:, c]) for c in range(3)
-    ])
+    use_interp = (K_req < N)
+    if use_interp:
+        K = K_req
+        t_coarse, W_interp = _chebyshev_barycentric_matrix(t_fine, t_min, t_max, K)
+        order = np.argsort(t_fine)
+        t_sorted = t_fine[order]
+        obs_sorted = obs[order]
+        obs_coarse = np.column_stack([
+            np.interp(t_coarse, t_sorted, obs_sorted[:, c]) for c in range(3)
+        ])
+    else:
+        K = N
+        W_interp = None
+        obs_coarse = obs
 
     M_sub = len(subs)
     stack_E = np.empty((M_sub, N, 3), dtype=np.complex128) if (use_neumaier and return_E) else None
@@ -201,13 +207,13 @@ def compute_fpo_near_field_cut(fpo_data: dict, obs_points: np.ndarray,
         sph_c = (np.exp(-1j * k * R_m) / np.maximum(R_m, 1e-15))[:, None]
 
         if return_E:
-            val_E = (W_interp @ E_env_c) * sph_c
+            val_E = ((W_interp @ E_env_c) if use_interp else E_env_c) * sph_c
             if use_neumaier:
                 stack_E[m] = val_E
             else:
                 E_acc += val_E
         if return_H:
-            val_H = (W_interp @ H_env_c) * sph_c
+            val_H = ((W_interp @ H_env_c) if use_interp else H_env_c) * sph_c
             if use_neumaier:
                 stack_H[m] = val_H
             else:
@@ -510,22 +516,36 @@ def compute_fpo_near_field_2d(fpo_data: dict, x_grid: np.ndarray, y_grid: np.nda
     dist_typ = max(float(np.linalg.norm(r_mid - subs[len(subs) // 2]["r_m"])), max_r)
     if int(nx_cheb) <= 0:
         n_nyq_x = (k * max_r / np.pi) * min(2.0, float(xg.max() - xg.min()) / dist_typ)
-        Kx = min(max(int(min_nodes), int(np.ceil(oversample * n_nyq_x)) + 8), Nx)
+        Kx_req = max(int(min_nodes), int(np.ceil(oversample * n_nyq_x)) + 8)
     else:
-        Kx = min(int(nx_cheb), Nx)
+        Kx_req = int(nx_cheb)
     if int(ny_cheb) <= 0:
         n_nyq_y = (k * max_r / np.pi) * min(2.0, float(yg.max() - yg.min()) / dist_typ)
-        Ky = min(max(int(min_nodes), int(np.ceil(oversample * n_nyq_y)) + 8), Ny)
+        Ky_req = max(int(min_nodes), int(np.ceil(oversample * n_nyq_y)) + 8)
     else:
-        Ky = min(int(ny_cheb), Ny)
+        Ky_req = int(ny_cheb)
 
-    xc, Wx = _chebyshev_barycentric_matrix(xg, float(xg.min()), float(xg.max()), Kx)
-    yc, Wy = _chebyshev_barycentric_matrix(yg, float(yg.min()), float(yg.max()), Ky)
-    Xc, Yc = np.meshgrid(xc, yc, indexing="ij")
-    obs_coarse = np.stack([Xc.ravel(), Yc.ravel(), np.full(Kx * Ky, float(z_val))], axis=-1)
+    use_wx = (Kx_req < Nx)
+    use_wy = (Ky_req < Ny)
+    if use_wx:
+        Kx = Kx_req
+        xc, Wx = _chebyshev_barycentric_matrix(xg, float(xg.min()), float(xg.max()), Kx)
+    else:
+        Kx, xc, Wx = Nx, xg, None
+    if use_wy:
+        Ky = Ky_req
+        yc, Wy = _chebyshev_barycentric_matrix(yg, float(yg.min()), float(yg.max()), Ky)
+    else:
+        Ky, yc, Wy = Ny, yg, None
 
     Xf, Yf = np.meshgrid(xg, yg, indexing="ij")
     obs_fine = np.stack([Xf.ravel(), Yf.ravel(), np.full(Nx * Ny, float(z_val))], axis=-1)
+    if (not use_wx) and (not use_wy):
+        # 粗节点数已不小于目标网格：直接在目标均匀网格求值，零插值误差且免除插值矩阵乘
+        obs_coarse = obs_fine
+    else:
+        Xc, Yc = np.meshgrid(xc, yc, indexing="ij")
+        obs_coarse = np.stack([Xc.ravel(), Yc.ravel(), np.full(Kx * Ky, float(z_val))], axis=-1)
 
     M_sub = len(subs)
     stack_E = np.empty((M_sub, Nx, Ny, 3), dtype=np.complex128) if (use_neumaier and return_E) else None
@@ -540,13 +560,23 @@ def compute_fpo_near_field_2d(fpo_data: dict, x_grid: np.ndarray, y_grid: np.nda
         R_m = np.linalg.norm(obs_fine - sub["r_m"][None, :], axis=-1).reshape(Nx, Ny)
         sph_c = (np.exp(-1j * k * R_m) / np.maximum(R_m, 1e-15))[..., None]
         if return_E:
-            E_f_2d = np.einsum("ix,jy,xyc->ijc", Wx, Wy, E_env_c.reshape(Kx, Ky, 3), optimize=True) * sph_c
+            arr_E = E_env_c.reshape(Kx, Ky, 3)
+            if use_wx:
+                arr_E = np.matmul(Wx, arr_E.reshape(Kx, Ky * 3)).reshape(Nx, Ky, 3)
+            if use_wy:
+                arr_E = np.matmul(Wy[None, :, :], arr_E)
+            E_f_2d = arr_E * sph_c
             if use_neumaier:
                 stack_E[m] = E_f_2d
             else:
                 E_acc += E_f_2d
         if return_H:
-            H_f_2d = np.einsum("ix,jy,xyc->ijc", Wx, Wy, H_env_c.reshape(Kx, Ky, 3), optimize=True) * sph_c
+            arr_H = H_env_c.reshape(Kx, Ky, 3)
+            if use_wx:
+                arr_H = np.matmul(Wx, arr_H.reshape(Kx, Ky * 3)).reshape(Nx, Ky, 3)
+            if use_wy:
+                arr_H = np.matmul(Wy[None, :, :], arr_H)
+            H_f_2d = arr_H * sph_c
             if use_neumaier:
                 stack_H[m] = H_f_2d
             else:

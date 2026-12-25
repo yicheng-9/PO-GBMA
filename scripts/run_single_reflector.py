@@ -30,13 +30,13 @@ class AntennaConfig:
     run_fpo: bool = True
     run_gbma: bool = False
     run_fpo_gbma: bool = True
-    run_aperture: bool = True
+    run_aperture: bool = False
 
     # ---- 几何与电参数 ----
     freq: float = 12e9
     D: float = 1.0
     F: float = 0.6
-    offset_x: float = 0.5
+    offset_x: float = 0.0
     offset_y: float = 0.0
     edge_angle_deg: float = 45.0
     edge_taper_db: float = -12.0
@@ -46,7 +46,7 @@ class AntennaConfig:
     pol_type: str = "ludwig3"
 
     # ---- 扫描与输出切面 ----
-    theta_scan_deg: tuple = (0.0, 45.0, 1801)
+    theta_scan_deg: tuple = (-5.0, 5.0, 1001)
     phi_list: tuple = (0.0, 45.0, 90.0)
     save_cut: bool = True
     out_dir: Path = CUTS_SINGLE_DIR

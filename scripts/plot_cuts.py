@@ -62,7 +62,7 @@ def run_single_plot(show: bool = True):
     curves = [
         (CUTS_SINGLE_DIR / "FPO_CO_phi0.cut", "FPO CO (φ=0°)", "-", "co"),
         (CUTS_SINGLE_DIR / "FPO_GBMA_CO_phi0.cut", "FPO-GBMA CO (φ=0°)", "--", "co"),
-        (CUTS_SINGLE_DIR / "AP_CO_phi0.cut", "孔径场法 CO (φ=0°)", ":", "co"),
+        # (CUTS_SINGLE_DIR / "AP_CO_phi0.cut", "孔径场法 CO (φ=0°)", ":", "co"),
     ]
     valid = [(p, lbl, ls, comp) for p, lbl, ls, comp in curves if p.exists()]
     if not valid:

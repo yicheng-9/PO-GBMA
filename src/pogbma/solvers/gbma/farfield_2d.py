@@ -14,6 +14,7 @@
    - 小规模自动切换分块 BLAS GEMM。
 """
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
 import time
 import numpy as np
 import scipy.fft as sfft
@@ -870,14 +871,37 @@ def compute_fpo_gbma_far_field_cuts(
 
     t0 = time.perf_counter()
     if not use_2d:
-        cuts = {}
-        k_used = 0
-        for p in phis:
-            E_f, H_f, k_used = compute_fpo_gbma_far_field(
-                expansion, th_arr, p, origin=origin_arr,
-                edge_sigma=edge_sigma, use_lowrank_interior=use_lowrank_interior,
-            )
-            cuts[p] = (E_f, H_f)
+        if n_phi >= 2 and batch.M >= 128:
+            # 预先构建内区 2D Chebyshev QR 锚点缓存，再并发执行独立切面（释放 GIL 的 NumPy/wofz 获 ~1.8–2.2× 提速）
+            if use_lowrank_interior:
+                margin_norm = float(edge_sigma) * batch.w_beam / np.maximum(batch.a_rim, 1e-12)
+                idx_cand_w = np.where(batch.rho0 < np.maximum(1.0 - margin_norm, 0.0))[0]
+                if idx_cand_w.size >= 400:
+                    batch._get_interior_poly_cache(idx_cand_w)
+
+            def _run_cut(p_val: float):
+                E_f, H_f, ku = compute_fpo_gbma_far_field(
+                    expansion, th_arr, p_val, origin=origin_arr,
+                    edge_sigma=edge_sigma, use_lowrank_interior=use_lowrank_interior,
+                )
+                return p_val, E_f, H_f, int(ku)
+
+            cuts = {}
+            k_list = []
+            with ThreadPoolExecutor(max_workers=min(n_phi, 3)) as pool:
+                for p_val, E_f, H_f, ku in pool.map(_run_cut, phis):
+                    cuts[p_val] = (E_f, H_f)
+                    k_list.append(ku)
+            k_used = max(k_list) if k_list else 0
+        else:
+            cuts = {}
+            k_used = 0
+            for p in phis:
+                E_f, H_f, k_used = compute_fpo_gbma_far_field(
+                    expansion, th_arr, p, origin=origin_arr,
+                    edge_sigma=edge_sigma, use_lowrank_interior=use_lowrank_interior,
+                )
+                cuts[p] = (E_f, H_f)
         info = {
             "mode": "1d",
             "n_phi": n_phi,

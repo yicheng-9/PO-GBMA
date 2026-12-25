@@ -33,6 +33,7 @@ from pogbma.solvers.po.fpo_solver import build_fpo_subdomains, compute_fpo_far_f
 from pogbma.solvers.po.fpo_nearfield import (
     compute_po_near_field,
     compute_fpo_near_field_cut,
+    compute_fpo_near_field_2d,
     compute_fpo_near_field_polar,
 )
 from pogbma.solvers.gbma import gb_single as gs
@@ -581,6 +582,123 @@ class TestDualAndNearField(unittest.TestCase):
             self.assertLess(abs(ms["peak_diff_db"]), 0.05)
             self.assertLess(ms["max_amp_err_db"], -40.0)
             self.assertLess(ms["rms_complex_err_db"], -48.0)
+
+    def test_stage1_mirror_folding_and_2d_tangent_lsq(self):
+        """验证 Stage 1 精确镜像折叠（轴对称 8->3、偏馈 16->9、非对称自动回退）与 2D 切向展开一致性。"""
+        geom = build_cassegrain_geometry(10.0, 0.6, 0.5, 1.5)
+        feed = ComplexGaussianFeed(15.0e9, edge_angle_deg=geom["theta_s_deg"], edge_taper_db=-12.0, pol_angle_deg=0.0)
+        hyp = HyperboloidReflector(
+            geom["a_h"], geom["b_h"], geom["z0_hyp"],
+            geom["rho_sub_max"], geom["z_F2"], geom["z_sub_rim"],
+        )
+        sub = SubreflectorGBMA(
+            feed, hyp, spacing_ratio=0.85, cone_margin=1.25,
+            reg=1e-10, dual_pol=True, match_mode="J", higher_order=True,
+        )
+        self.assertLess(sub.lsq_rel_err, 1e-4)
+
+        rho_g = np.linspace(0.0, 5.0, 48)
+        phi_8 = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
+        z_fn = lambda x, y: (x * x + y * y) / (4.0 * geom["F_main"])
+
+        E_sym, H_sym, _ = sub.scattered_near_field_polar(
+            rho_g, phi_8, z_fn, return_E=True, return_H=True, auto_symmetry=True,
+        )
+        self.assertEqual(sub.last_symmetry_reduction, (3, 8))
+        E_ref, H_ref, _ = sub.scattered_near_field_polar(
+            rho_g, phi_8, z_fn, return_E=True, return_H=True, auto_symmetry=False,
+        )
+        self.assertEqual(sub.last_symmetry_reduction, (8, 8))
+        self.assertLess(float(safe_db(np.linalg.norm(H_sym - H_ref) / np.linalg.norm(H_ref))), -100.0)
+        self.assertLess(float(safe_db(np.linalg.norm(E_sym - E_ref) / np.linalg.norm(E_ref))), -100.0)
+
+        # 打破 y 对称（ox=0, oy=0.3）时仅剩 yz 镜像；打破 x,y 双对称时必须零风险自动回退 (8, 8)
+        _, H_asym_s, _ = sub.scattered_near_field_polar(
+            rho_g, phi_8, z_fn, return_E=False, return_H=True,
+            offset_x=0.35, offset_y=0.25, auto_symmetry=True,
+        )
+        self.assertEqual(sub.last_symmetry_reduction, (8, 8))
+        _, H_asym_r, _ = sub.scattered_near_field_polar(
+            rho_g, phi_8, z_fn, return_E=False, return_H=True,
+            offset_x=0.35, offset_y=0.25, auto_symmetry=False,
+        )
+        self.assertLess(float(safe_db(np.linalg.norm(H_asym_s - H_asym_r) / np.linalg.norm(H_asym_r))), -140.0)
+
+        # 仅偏置 x（偏馈典型情况）：自动激活 xz 镜像折叠 (16 -> 9) 且误差 < -100 dB
+        phi_16 = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
+        _, H_off_s, _ = sub.scattered_near_field_polar(
+            rho_g, phi_16, z_fn, return_E=False, return_H=True,
+            offset_x=0.50, offset_y=0.0, auto_symmetry=True,
+        )
+        self.assertEqual(sub.last_symmetry_reduction, (9, 16))
+        _, H_off_r, _ = sub.scattered_near_field_polar(
+            rho_g, phi_16, z_fn, return_E=False, return_H=True,
+            offset_x=0.50, offset_y=0.0, auto_symmetry=False,
+        )
+        self.assertLess(float(safe_db(np.linalg.norm(H_off_s - H_off_r) / np.linalg.norm(H_off_r))), -100.0)
+
+    def test_nearfield_saturation_zero_interp_and_threaded_gbma(self):
+        """验证 1D/2D 近场 FPO 粗节点饱和零插值精度以及近场 GBMA L3 多线程流式规约精确不变性。"""
+        freq = 12e9
+        D, F, z_plane = 1.0, 0.6, 1.5
+        feed = ComplexGaussianFeed(freq, edge_angle_deg=45.0, edge_taper_db=-12.0)
+        focus = np.array([0.0, 0.0, F])
+        axis = np.array([0.0, 0.0, -1.0])
+        nr, na = po_mesh_sizes(D, feed.lam, theta_max_deg=45.0, max_step_lam=0.5)
+        pos, norms, wts, _ = generate_parabolic_quadrature(F, D, nr, na)
+        _, H_inc = feed.fields(pos, focus, axis)
+        fpo_data = build_fpo_subdomains(pos, norms, wts, H_inc, feed.k, D, n_sub=8)
+
+        # 1. 1D 近场 FPO 节点饱和 (N=15 < K_req)：直接在目标点求值，零插值误差
+        xs1 = np.linspace(-0.6, 0.6, 15)
+        obs1 = np.stack([xs1, np.zeros_like(xs1), np.full_like(xs1, z_plane)], axis=-1)
+        E_po1, H_po1 = compute_po_near_field(pos, norms, wts, H_inc, feed.k, obs1, return_E=True, return_H=True)
+        E_f1, H_f1, k1 = compute_fpo_near_field_cut(fpo_data, obs1, scan_coord=xs1, return_E=True, return_H=True)
+        self.assertEqual(k1, xs1.size)
+        self.assertLess(float(safe_db(np.max(np.abs(E_f1 - E_po1)) / np.max(np.abs(E_po1)))), -220.0)
+        self.assertLess(float(safe_db(np.max(np.abs(H_f1 - H_po1)) / np.max(np.abs(H_po1)))), -220.0)
+
+        # 2. 2D 近场 FPO 双轴饱和 (11×11)：零插值误差
+        xg_s = np.linspace(-0.6, 0.6, 11)
+        yg_s = np.linspace(-0.6, 0.6, 11)
+        Xs, Ys = np.meshgrid(xg_s, yg_s, indexing="ij")
+        obs_s = np.stack([Xs.ravel(), Ys.ravel(), np.full(Xs.size, z_plane)], axis=-1)
+        E_po2, H_po2 = compute_po_near_field(pos, norms, wts, H_inc, feed.k, obs_s, return_E=True, return_H=True)
+        E_f2, H_f2, (kx, ky) = compute_fpo_near_field_2d(
+            fpo_data, xg_s, yg_s, z_plane, nx_cheb=0, ny_cheb=0, return_E=True, return_H=True,
+        )
+        self.assertEqual((kx, ky), (xg_s.size, yg_s.size))
+        self.assertLess(float(safe_db(np.max(np.abs(E_f2.reshape(-1, 3) - E_po2)) / np.max(np.abs(E_po2)))), -220.0)
+        self.assertLess(float(safe_db(np.max(np.abs(H_f2.reshape(-1, 3) - H_po2)) / np.max(np.abs(H_po2)))), -220.0)
+
+        # 3. 2D 近场 FPO 单轴饱和 (35×9：x 轴插值、y 轴饱和直算)
+        xg_m = np.linspace(-0.6, 0.6, 35)
+        yg_m = np.linspace(-0.6, 0.6, 9)
+        Xm, Ym = np.meshgrid(xg_m, yg_m, indexing="ij")
+        obs_m = np.stack([Xm.ravel(), Ym.ravel(), np.full(Xm.size, z_plane)], axis=-1)
+        E_pom, _ = compute_po_near_field(pos, norms, wts, H_inc, feed.k, obs_m, return_E=True, return_H=False)
+        E_fm, _, (kxm, kym) = compute_fpo_near_field_2d(
+            fpo_data, xg_m, yg_m, z_plane, nx_cheb=0, ny_cheb=0, return_E=True, return_H=False,
+        )
+        self.assertLess(kxm, xg_m.size)
+        self.assertEqual(kym, yg_m.size)
+        self.assertLess(float(safe_db(np.max(np.abs(E_fm.reshape(-1, 3) - E_pom)) / np.max(np.abs(E_pom)))), -120.0)
+
+        # 4. 近场 GBMA 多线程 L3 分块流式规约 vs 单线程精确不变性（< -240 dB）
+        cfg = SimpleNamespace(
+            freq=freq, D=D, F=F, offset_x=0.0, offset_y=0.0,
+            gbma_beam_mode="hex_fft", gbma_hex_w_scale=0.80, gbma_hex_spacing_ratio=0.85,
+            gbma_dual_pol=True, gbma_higher_order=False,
+        )
+        exp = build_gbma_expansion(feed, cfg, verbose=False)
+        xg_g = np.linspace(-0.5, 0.5, 16)
+        yg_g = np.linspace(-0.5, 0.5, 16)
+        Xg, Yg = np.meshgrid(xg_g, yg_g, indexing="ij")
+        obs_g = np.stack([Xg.ravel(), Yg.ravel(), np.full(Xg.size, z_plane)], axis=-1)
+        E_s, H_s = compute_gbma_near_field(exp, obs_g, return_H=True, include_nf_term=True, n_workers=1)
+        E_t, H_t = compute_gbma_near_field(exp, obs_g, return_H=True, include_nf_term=True, n_workers=2)
+        self.assertLess(float(safe_db(np.max(np.abs(E_t - E_s)) / np.max(np.abs(E_s)))), -240.0)
+        self.assertLess(float(safe_db(np.max(np.abs(H_t - H_s)) / np.max(np.abs(H_s)))), -240.0)
 
 
 if __name__ == "__main__":

@@ -48,7 +48,7 @@ from pogbma.solvers.gbma.vector_expand import (
     fit_hex_fft_vector_gb_beams,
     apply_hex_fft_curved_defect_correction,
 )
-from pogbma.solvers.gbma.farfield import compute_fpo_gbma_far_field
+from pogbma.solvers.gbma.farfield_2d import compute_fpo_gbma_far_field_cuts
 from pogbma.solvers.gbma import gb_farfield as gff
 
 
@@ -483,22 +483,28 @@ def run_benchmark(cfg: OffsetDual50GHzConfig, show: bool = False):
     t_s2 = time.perf_counter() - ts2
 
     ts3 = time.perf_counter()
+    gb_cuts_raw, s3_info = compute_fpo_gbma_far_field_cuts(
+        surf_gb, th_deg, cfg.phi_cuts, mode="auto",
+    )
     gb_co_cx: dict[float, tuple[np.ndarray, np.ndarray]] = {}
-    K_gb = []
     for phi in cfg.phi_cuts:
-        Eg, _, Kg = compute_fpo_gbma_far_field(surf_gb, th_deg, phi)
+        Eg, _ = gb_cuts_raw[float(phi)]
         gb_co_cx[phi] = _extract_co_cx(Eg, th_deg, phi, cfg.pol_angle_deg)
-        K_gb.append(Kg)
     t_s3 = time.perf_counter() - ts3
     t_gb_tot = t_s1 + t_s2 + t_s3
     t_gb_1c = t_s1 + t_s2 + t_s3 / len(cfg.phi_cuts)
     t_fpo_1c = t_task1 + t_task2 + t_task3 / len(cfg.phi_cuts)
 
+    s3_tag = (
+        f"mode=1D并行 (K={s3_info.get('K_1d', 0)}/{cfg.n_theta}, {len(cfg.phi_cuts)} 切面)"
+        if s3_info.get("mode") == "1d"
+        else f"mode=2D ({s3_info.get('backend', '2d')}, K_int={s3_info.get('K_int_2d')}, K_edge={s3_info.get('K_edge_2d')})"
+    )
     print(f"\n[Full-GBMA V2 (Zero-Pole HP-HO-NF + 0-CG 2D-FFT + {'6邻域差核' if cfg.gbma_defect_corr else '无差核'})]")
     print(f"  Stage 1 副面: M_sub={len(sub_gbma.O_k)} 束 (w={sub_gbma.w_spot/lam:.2f}λ), LSQ={sub_gbma.lsq_rel_err:.2e}, 耗时 {t_s1*1e3:.1f} ms")
     print(f"  Stage 2 主面: M_main={int(np.sum(keep_mask))} 束 (w={w_eff*1e3:.2f} mm, θ_nyq={np.rad2deg(np.arcsin(lam/(2*dx_eff))):.2f}°), "
           f"极插值={k_rho}×{k_phi} (kb={kb_used}), 近场={t_nf_ms:.0f} ms, FFT={t_fft_ms:.1f} ms, 6邻域={t_dc_ms:.1f} ms, 耗时 {t_s2:.3f} s")
-    print(f"  Stage 3 远场: K={K_gb}/{cfg.n_theta} (3 切面), 耗时 {t_s3:.3f} s (单切面 {t_s3/len(cfg.phi_cuts)*1e3:.1f} ms)")
+    print(f"  Stage 3 远场: {s3_tag}, 耗时 {t_s3:.3f} s")
     print(f"  >>> Full-GBMA V2 总耗时: {t_gb_tot:.3f} s (较 Dual-FPO 提速 {t_fpo_tot/t_gb_tot:.2f}×) | "
           f"单切面参考 {t_gb_1c:.3f} s (提速 {t_fpo_1c/t_gb_1c:.2f}×)")
 
