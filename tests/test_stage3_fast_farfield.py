@@ -1,5 +1,7 @@
 """Stage 3 高速远场引擎（内区低秩核分离 + 零 Cardano 切线初值鞍点 + 统一 2D/多切面引擎）回归测试。"""
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
+import os
 import sys
 from pathlib import Path
 import unittest
@@ -23,6 +25,7 @@ from pogbma.solvers.gbma.farfield_2d import (
     compute_fpo_gbma_far_field_2d,
     compute_fpo_gbma_far_field_cuts,
     _synthesize_2d_transverse,
+    predict_edge_saddle_chebyshev_2d,
 )
 from pogbma.solvers.gbma.dual_stage import (
     build_cassegrain_geometry,
@@ -195,6 +198,128 @@ class TestStage3FastFarField(unittest.TestCase):
         th_d = np.rad2deg(np.arcsin(np.sign(du[m_d]) * np.hypot(du[m_d], dv[m_d])))
         E_ref45, _, _ = compute_fpo_gbma_far_field(dual, th_d, 45.0)
         self.assertLess(_rel_err_db(E2d[m_d, m_d], E_ref45), -80.0)
+
+    def test_quadratic_halley_and_numba_edge_saddle_parity(self):
+        """验证二阶 Citardauq + 护栏 Halley 与 Numba 并行/串行/多线程核相对 Cardano 及纯 NumPy 达机器级一致。"""
+        rng = np.random.default_rng(2027)
+        n = 1536
+        a_rim = np.concatenate([np.full(1400, 3.0), np.full(136, 0.40)])
+        w = 0.08
+        k = 2.0 * np.pi / 0.02
+        a0 = (-0.08 + 1j * (-2.0 / (k * w * w))) * np.ones(n)
+        a1 = (-0.07 + 1j * (-2.0 / (k * w * w))) * np.ones(n)
+        cc = 0.01 * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+        xs = 0.03 * rng.standard_normal(n) + 0.02j * rng.standard_normal(n)
+        ys = 0.03 * rng.standard_normal(n) + 0.02j * rng.standard_normal(n)
+        A1 = a_rim
+        A2 = 0.02 * a_rim * rng.standard_normal(n)
+        B1 = 0.02 * a_rim * rng.standard_normal(n)
+        B2 = a_rim * (0.95 + 0.1 * rng.random(n))
+        xo = -a_rim * (0.92 + 0.12 * rng.random(n))
+        yo = 0.02 * a_rim * rng.standard_normal(n)
+
+        X, Y = xo - xs, yo - ys
+        H1 = 4.0 * (a0 * A1 * A2 + a1 * B1 * B2 + cc * (A2 * B1 + B2 * A1))
+        H2 = 2.0 * (a0 * (A1 ** 2 - A2 ** 2) + a1 * (B1 ** 2 - B2 ** 2) + 2.0 * cc * (A1 * B1 - A2 * B2))
+        H3 = 2.0 * (a0 * A1 * X + a1 * B1 * Y + cc * (A1 * Y + B1 * X))
+        H4 = -2.0 * (a0 * A2 * X + a1 * B2 * Y + cc * (A2 * Y + B2 * X))
+        phi_c0 = _cardano_edge_seed(H1, H2, H3, H4)
+        phi_ref = _newton_edge_saddle_loop(phi_c0, H1, H2, H3, H4, newton_iters=12, tol=1e-12)[0]
+
+        phi_np, c_np, s_np, dD_np = _solve_edge_saddle_active(
+            a0, a1, cc, xs, ys, A1, A2, B1, B2, xo, yo,
+            return_trig=True, use_halley=True, use_numba=False,
+        )
+        old_env = os.environ.get("POGBMA_NUM_THREADS")
+        try:
+            os.environ["POGBMA_NUM_THREADS"] = "1"
+            phi_nb1, c_nb1, s_nb1, dD_nb1 = _solve_edge_saddle_active(
+                a0, a1, cc, xs, ys, A1, A2, B1, B2, xo, yo,
+                return_trig=True, use_halley=True, use_numba=True,
+            )
+            os.environ.pop("POGBMA_NUM_THREADS", None)
+            phi_nbm, c_nbm, s_nbm, dD_nbm = _solve_edge_saddle_active(
+                a0, a1, cc, xs, ys, A1, A2, B1, B2, xo, yo,
+                return_trig=True, use_halley=True, use_numba=True,
+            )
+        finally:
+            if old_env is None:
+                os.environ.pop("POGBMA_NUM_THREADS", None)
+            else:
+                os.environ["POGBMA_NUM_THREADS"] = old_env
+
+        ok = np.isfinite(phi_ref) & (np.abs(np.imag(phi_ref)) < 2.5)
+        self.assertLess(float(np.max(np.abs(phi_np[ok] - phi_ref[ok]))), 1e-10)
+        self.assertLess(float(np.max(np.abs(phi_nb1[ok] - phi_np[ok]))), 1e-13)
+        self.assertLess(float(np.max(np.abs(c_nb1[ok] - c_np[ok]))), 1e-13)
+        self.assertLess(float(np.max(np.abs(s_nb1[ok] - s_np[ok]))), 1e-13)
+        self.assertLess(float(np.max(np.abs(dD_nb1[ok] - dD_np[ok]))), 1e-11)
+        # 1T 与多线程 Numba 逐位一致
+        self.assertEqual(float(np.max(np.abs(phi_nbm - phi_nb1))), 0.0)
+
+        # 验证多线程并发调用线程安全（不触发 workqueue 竞争）
+        def _worker(_):
+            return _solve_edge_saddle_active(
+                a0, a1, cc, xs, ys, A1, A2, B1, B2, xo, yo,
+                use_halley=True, use_numba=True,
+            )
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            outs = list(pool.map(_worker, range(3)))
+        for o in outs:
+            self.assertEqual(float(np.max(np.abs(o - phi_nb1))), 0.0)
+
+    def test_edge_pre_saddle_pruning_and_2d_continuation(self):
+        """验证 2D 稀疏锚点 Chebyshev 延拓与 -125 dB 物理剪枝在宽角偏馈场景下精度优于 -105 dB。"""
+        refl = ParabolicReflector(F=1.2, D=1.5, offset_x=0.9, offset_y=0.0)
+        W = refl.focus()
+        ax = refl.center() - W
+        ax /= np.linalg.norm(ax)
+        feed = ComplexGaussianFeed(
+            15.0e9, edge_angle_deg=float(np.rad2deg(refl.theta_extent(W, ax))),
+            edge_taper_db=-12.0, pol_angle_deg=0.0,
+        )
+        exp = FarFieldGBExpansion(feed, refl, verbose=False).build()
+        batch = exp.batch_solver
+
+        # 1. evaluate_all_beams: Numba 无剪枝 vs NumPy 牛顿无剪枝 (< -130 dB)，以及 -125 dB 剪枝 (< -105 dB)
+        umax = float(np.sin(np.deg2rad(12.0)))
+        u1 = np.linspace(-umax, umax, 11)
+        U, V = np.meshgrid(u1, u1, indexing="ij")
+        C = np.sqrt(np.maximum(1.0 - U * U - V * V, 1e-6))
+        S_grid = np.column_stack([U.ravel(), V.ravel(), C.ravel()])
+
+        P_np = batch.evaluate_all_beams(
+            S_grid, skip_interior_edge=False, edge_prune_db=None, use_numba=False, use_halley=False,
+        )
+        P_nb_unp = batch.evaluate_all_beams(
+            S_grid, skip_interior_edge=False, edge_prune_db=None, use_numba=True, use_halley=True,
+        )
+        phi_init, used_c = predict_edge_saddle_chebyshev_2d(
+            batch, u1, u1, -umax, umax, -umax, umax, np.arange(batch.M), mode="always",
+        )
+        self.assertTrue(used_c)
+        self.assertIsNotNone(phi_init)
+        P_nb_pruned = batch.evaluate_all_beams(
+            S_grid, skip_interior_edge=False, phi_init=phi_init,
+            edge_prune_db=-125.0, use_numba=True, use_halley=True,
+        )
+        self.assertLess(_rel_err_db(P_nb_unp, P_np), -130.0)
+        self.assertLess(_rel_err_db(P_nb_pruned, P_np), -105.0)
+        self.assertGreater(batch.last_edge_pruned_ratio, 0.05)
+
+        # 2. 端到端 2D 远场：auto 延拓 + -125 dB 剪枝 vs 关闭延拓且无剪枝 (< -110 dB)
+        E2d_on, _, _, _, info_on = compute_fpo_gbma_far_field_2d(
+            exp, theta_max_deg=12.0, n_u=41, n_v=41,
+            edge_continuation="auto", edge_prune_db=-125.0,
+        )
+        E2d_off, _, _, _, _ = compute_fpo_gbma_far_field_2d(
+            exp, theta_max_deg=12.0, n_u=41, n_v=41,
+            edge_continuation="off", edge_prune_db=None,
+        )
+        self.assertTrue(info_on["edge_continuation_used"])
+        self.assertGreater(info_on["edge_pruned_ratio"], 0.05)
+        self.assertLess(_rel_err_db(E2d_on, E2d_off), -110.0)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,10 @@
   Chebyshev 节点数，显式传入正整数时与旧行为完全一致。
 """
 from __future__ import annotations
+import cmath
+from concurrent.futures import ThreadPoolExecutor
+import math
+import os
 import threading
 import time
 import numpy as np
@@ -14,6 +18,34 @@ from scipy.linalg import qr as _scipy_qr
 import scipy.sparse as sp
 from scipy.fft import next_fast_len as _fft_next_fast_len
 from scipy.special import wofz
+
+try:
+    from numba import (
+        njit as _nb_njit,
+        prange as _nb_prange,
+        set_num_threads as _nb_set_threads,
+        config as _nb_config,
+    )
+    _HAS_NUMBA = True
+    _NUMBA_MAX_THREADS = int(_nb_config.NUMBA_NUM_THREADS)
+except Exception:
+    _HAS_NUMBA = False
+    _NUMBA_MAX_THREADS = 1
+
+_NUMBA_PAR_LOCK = threading.Lock()
+_WO_PAR_LOCK = threading.Lock()
+_WO_POOL: ThreadPoolExecutor | None = None
+_WO_POOL_WORKERS: int = 0
+
+
+def _get_wofz_pool(nw: int) -> ThreadPoolExecutor:
+    global _WO_POOL, _WO_POOL_WORKERS
+    if _WO_POOL is None or _WO_POOL_WORKERS != nw:
+        if _WO_POOL is not None:
+            _WO_POOL.shutdown(wait=False)
+        _WO_POOL = ThreadPoolExecutor(max_workers=nw)
+        _WO_POOL_WORKERS = nw
+    return _WO_POOL
 
 from pogbma.core.surface import ParabolicReflector, LocalSurfaceModel, LocalQuadraticSurface
 from pogbma.core.ticra_field import spherical_hats
@@ -37,6 +69,45 @@ from pogbma.solvers.gbma.higher_order import (
 _PI = np.pi
 _SQRT2PI = np.sqrt(2.0 * np.pi)
 _SQRTPI = np.sqrt(np.pi)
+_SQRT3_HALF = 0.5 * math.sqrt(3.0)
+
+
+def _resolve_farfield_threads(n_workers: int = 0, default_cap: int = 8) -> int:
+    """统一解析远场并行线程数：显式 n_workers > POGBMA_NUM_THREADS > 自动核数上限。"""
+    if int(n_workers) > 0:
+        return int(n_workers)
+    env_val = os.environ.get("POGBMA_NUM_THREADS", "").strip()
+    if env_val:
+        try:
+            parsed = int(env_val)
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            pass
+    return max(1, min(int(default_cap), int(os.cpu_count() or 1)))
+
+
+def _eval_wofz_fast(z: np.ndarray) -> np.ndarray:
+    """在超大数组上多线程并发调用释放 GIL 的 Faddeeva `wofz`（自动规避嵌套线程过载）。"""
+    n = z.size
+    nw = _resolve_farfield_threads()
+    if nw <= 1 or n < 32_768 or not _WO_PAR_LOCK.acquire(blocking=False):
+        return wofz(z)
+    try:
+        n_chunks = min(nw, max(2, n // 16_384))
+        edges = np.linspace(0, n, n_chunks + 1, dtype=np.intp)
+        out = np.empty(n, dtype=np.complex128)
+        slices = [(int(edges[i]), int(edges[i + 1])) for i in range(n_chunks) if edges[i + 1] > edges[i]]
+
+        def _worker(ab: tuple[int, int]):
+            a, b = ab
+            out[a:b] = wofz(z[a:b])
+
+        pool = _get_wofz_pool(nw)
+        list(pool.map(_worker, slices))
+        return out
+    finally:
+        _WO_PAR_LOCK.release()
 
 
 def _normalize(v: np.ndarray) -> np.ndarray:
@@ -164,6 +235,39 @@ def _edge_D_dD_H(phi: np.ndarray, H1, H2, H3, H4):
     return D, dD, c, s
 
 
+def _edge_D_dD_ddD_H(phi: np.ndarray, H1, H2, H3, H4):
+    """零额外三角函数开销同时计算 D(φ)、D'(φ) 与 D''(φ)（供三阶 Halley 迭代复用 c, s, c2, s2）。"""
+    c = np.cos(phi)
+    s = np.sin(phi)
+    c2 = c * c - s * s
+    s2 = 2.0 * s * c
+    D = H3 * s + H4 * c + 0.5 * (H2 * s2 - H1 * c2)
+    dD = H3 * c - H4 * s + H2 * c2 + H1 * s2
+    ddD = -H3 * s - H4 * c - 2.0 * H2 * s2 + 2.0 * H1 * c2
+    return D, dD, ddD, c, s
+
+
+def _quadratic_edge_seed(H1, H2, H3, H4):
+    """二阶泰勒展开 + Citardauq 数值稳定求根生成 O(|φ|^3) 精度边缘鞍点闭式初值。
+
+    将 D(φ) 在 φ=0 处展开至二阶：
+        D(φ) ≈ d0 + d1·φ + d2·φ²，其中 d0 = H4 - ½H1, d1 = H3 + H2, d2 = H1 - ½H4。
+    选取与 d1 同半平面的平方根分支 Re(d1^* Δ) >= 0，用 φ_quad = -2·d0 / (d1 + Δ) 消除
+    d2 -> 0 时的灾难性相消，使其平滑退化为一阶切线初值 -d0 / d1。
+    """
+    with np.errstate(all="ignore"):
+        d0 = H4 - 0.5 * H1
+        d1 = H3 + H2
+        d2 = H1 - 0.5 * H4
+        disc = np.sqrt(d1 * d1 - 4.0 * d0 * d2)
+        flip = (d1.real * disc.real + d1.imag * disc.imag) < 0.0
+        disc = np.where(flip, -disc, disc)
+        denom = d1 + disc
+        ok = np.isfinite(denom) & (np.abs(denom) > 1e-14)
+        phi_q = np.where(ok, (-2.0 * d0) / np.where(ok, denom, 1.0 + 0.0j), np.nan)
+    return phi_q, d0, d1, d2
+
+
 def _cardano_edge_seed(H1, H2, H3, H4):
     """基于三次方程 Cardano 闭式解生成边缘鞍点初值（供强曲率/大偏角回退使用）。"""
     H5 = -0.5 * H1
@@ -202,7 +306,8 @@ def _newton_edge_saddle_loop(phi, H1, H2, H3, H4, newton_iters: int = 12, tol: f
     """在 4 系数三角傅里叶形式上执行活动掩码阻尼复牛顿迭代。"""
     act = None
     H1_a, H2_a, H3_a, H4_a = H1, H2, H3, H4
-    phi_a = phi
+    phi_a = phi.copy()
+    phi_out = phi_a
 
     with np.errstate(all="ignore"):
         D_val, dD, c_a, s_a = _edge_D_dD_H(phi_a, H1_a, H2_a, H3_a, H4_a)
@@ -257,29 +362,805 @@ def _newton_edge_saddle_loop(phi, H1, H2, H3, H4, newton_iters: int = 12, tol: f
                 c_a[rej] = c_r
                 s_a[rej] = s_r
             if act is None:
-                phi = phi_a
+                phi_out = phi_a
                 c_out, s_out, dD_out, D_out = c_a, s_a, dD, D_val
             else:
-                phi[act] = phi_a
+                phi_out[act] = phi_a
                 c_out[act] = c_a
                 s_out[act] = s_a
                 dD_out[act] = dD
                 D_out[act] = D_val
-    return phi, c_out, s_out, dD_out, D_out
+    return phi_out, c_out, s_out, dD_out, D_out
+
+
+def _halley_edge_saddle_loop(phi, H1, H2, H3, H4, newton_iters: int = 12, tol: float = 1e-12):
+    """在 4 系数三角傅里叶形式上执行活动掩码三阶 Halley 立方收敛迭代（失败自动回落阻尼牛顿）。"""
+    act = None
+    H1_a, H2_a, H3_a, H4_a = H1, H2, H3, H4
+    phi_a = phi.copy()
+    phi_out = phi_a
+
+    with np.errstate(all="ignore"):
+        D_val, dD, ddD, c_a, s_a = _edge_D_dD_ddD_H(phi_a, H1_a, H2_a, H3_a, H4_a)
+        c_out, s_out, dD_out, D_out = c_a, s_a, dD, D_val
+        for _ in range(newton_iters):
+            Dabs = np.abs(D_val)
+            still = (Dabs >= tol) & np.isfinite(Dabs) & np.isfinite(dD) & (np.abs(dD) > 1e-300)
+            n_still = int(np.sum(still))
+            if n_still == 0:
+                break
+            if n_still < int(0.70 * phi_a.size):
+                if act is None:
+                    act = np.where(still)[0].astype(np.int32)
+                    c_out = c_out.copy()
+                    s_out = s_out.copy()
+                    dD_out = dD_out.copy()
+                    D_out = D_out.copy()
+                else:
+                    act = act[still]
+                phi_a = phi_a[still]
+                H1_a, H2_a, H3_a, H4_a = H1_a[still], H2_a[still], H3_a[still], H4_a[still]
+                D_val, dD, ddD, Dabs = D_val[still], dD[still], ddD[still], Dabs[still]
+                still_mask = None
+            elif n_still < phi_a.size:
+                still_mask = still
+            else:
+                still_mask = None
+
+            denom_h = 2.0 * dD * dD - D_val * ddD
+            dD_abs2 = dD.real * dD.real + dD.imag * dD.imag
+            ok_h = (
+                np.isfinite(denom_h)
+                & (np.abs(denom_h) > 1e-300)
+                & (np.abs(D_val * ddD) < 0.8 * dD_abs2)
+            )
+            step_n = D_val / dD
+            step = np.where(ok_h, (2.0 * D_val * dD) / np.where(ok_h, denom_h, 1.0 + 0.0j), step_n)
+            mag = np.abs(step)
+            step = step * np.where(mag > 0.3, 0.3 / np.maximum(mag, 1e-300), 1.0)
+            if still_mask is not None:
+                step = np.where(still_mask, step, 0.0)
+            trial = phi_a - step
+            Dt, dDt, ddDt, ct, st = _edge_D_dD_ddD_H(trial, H1_a, H2_a, H3_a, H4_a)
+            accept = np.isfinite(Dt) & ((np.abs(Dt) < Dabs) | (step == 0.0))
+            if np.all(accept):
+                phi_a = trial
+                D_val, dD, ddD, c_a, s_a = Dt, dDt, ddDt, ct, st
+            else:
+                mag_n = np.abs(step_n)
+                step_n_c = step_n * np.where(mag_n > 0.3, 0.3 / np.maximum(mag_n, 1e-300), 1.0)
+                if still_mask is not None:
+                    step_n_c = np.where(still_mask, step_n_c, 0.0)
+                phi_a = np.where(accept, trial, phi_a - 0.5 * step_n_c)
+                D_val = Dt.copy()
+                dD = dDt.copy()
+                ddD = ddDt.copy()
+                c_a = ct.copy()
+                s_a = st.copy()
+                rej = ~accept
+                D_r, dD_r, ddD_r, c_r, s_r = _edge_D_dD_ddD_H(
+                    phi_a[rej], H1_a[rej], H2_a[rej], H3_a[rej], H4_a[rej],
+                )
+                D_val[rej] = D_r
+                dD[rej] = dD_r
+                ddD[rej] = ddD_r
+                c_a[rej] = c_r
+                s_a[rej] = s_r
+            if act is None:
+                phi_out = phi_a
+                c_out, s_out, dD_out, D_out = c_a, s_a, dD, D_val
+            else:
+                phi_out[act] = phi_a
+                c_out[act] = c_a
+                s_out[act] = s_a
+                dD_out[act] = dD
+                D_out[act] = D_val
+    return phi_out, c_out, s_out, dD_out, D_out
+
+
+if _HAS_NUMBA:
+    @_nb_njit(inline="always", fastmath=False)
+    def _nb_isfinite_c(z):
+        return math.isfinite(z.real) and math.isfinite(z.imag)
+
+    @_nb_njit(inline="always", fastmath=False)
+    def _nb_spim(z):
+        r = cmath.sqrt(z)
+        return r if r.imag >= 0.0 else -r
+
+    @_nb_njit(inline="always", fastmath=False)
+    def _nb_srep(z):
+        r = cmath.sqrt(z)
+        return -r if r.real < 0.0 else r
+
+    @_nb_njit(inline="always", fastmath=False)
+    def _nb_cbrt_complex(z):
+        r = abs(z)
+        if r == 0.0:
+            return 0.0 + 0.0j
+        th = math.atan2(z.imag, z.real) / 3.0
+        rc = r ** (1.0 / 3.0)
+        return complex(rc * math.cos(th), rc * math.sin(th))
+
+    @_nb_njit(inline="always", fastmath=False)
+    def _nb_edge_D_dD_ddD(phi, H1, H2, H3, H4):
+        c = cmath.cos(phi)
+        s = cmath.sin(phi)
+        c2 = c * c - s * s
+        s2 = 2.0 * s * c
+        D = H3 * s + H4 * c + 0.5 * (H2 * s2 - H1 * c2)
+        dD = H3 * c - H4 * s + H2 * c2 + H1 * s2
+        ddD = -H3 * s - H4 * c - 2.0 * H2 * s2 + 2.0 * H1 * c2
+        return D, dD, ddD, c, s
+
+    @_nb_njit(inline="always", fastmath=False)
+    def _nb_cardano_edge_seed(H1, H2, H3, H4):
+        H5 = -0.5 * H1
+        if (abs(H1) + abs(H2)) < 1e-12 * (abs(H3) + abs(H4) + 1.0):
+            if abs(H3) > 1e-14:
+                phi = cmath.atan(-H4 / H3)
+            else:
+                phi = 0.0 + 0.0j
+            return phi if _nb_isfinite_c(phi) else (0.0 + 0.0j)
+        H2_safe = H2 if abs(H2) > 1e-14 else (1.0 + 0.0j)
+        al1 = (H4 - 2.0 * H1) / H2_safe
+        al2 = -2.0 * (H2 + H3) / H2_safe
+        al3 = -2.0 * (H4 + H5) / H2_safe
+        Q = (3.0 * al2 - al1 * al1) / 9.0
+        R_cb = (9.0 * al1 * al2 - 27.0 * al3 - 2.0 * al1 * al1 * al1) / 54.0
+        Sst = _nb_cbrt_complex(R_cb + cmath.sqrt(Q * Q * Q + R_cb * R_cb))
+        Tst = (-Q / Sst) if abs(Sst) > 1e-30 else (0.0 + 0.0j)
+        st_sum = Sst + Tst
+        st_im = complex(0.0, _SQRT3_HALF) * (Sst - Tst)
+        al1_3 = al1 / 3.0
+        z1 = st_sum - al1_3
+        z_mid = -0.5 * st_sum - al1_3
+        z2 = z_mid + st_im
+        z3 = z_mid - st_im
+        r1 = z1.real * z1.real + z1.imag * z1.imag
+        r2 = z2.real * z2.real + z2.imag * z2.imag
+        r3 = z3.real * z3.real + z3.imag * z3.imag
+        z_init = z1
+        r_best = r1
+        if r2 < r_best:
+            z_init = z2
+            r_best = r2
+        if r3 < r_best:
+            z_init = z3
+        phi = cmath.asin(z_init)
+        return phi if _nb_isfinite_c(phi) else (0.0 + 0.0j)
+
+    @_nb_njit(inline="always", fastmath=False)
+    def _nb_refine_edge_saddle(phi, D, dD, ddD, c, s, H1, H2, H3, H4, use_halley, newton_iters, tol):
+        for _ in range(newton_iters):
+            Dabs = abs(D)
+            if (not math.isfinite(Dabs)) or (Dabs < tol) or (not _nb_isfinite_c(dD)) or (abs(dD) <= 1e-300):
+                break
+            step_n = D / dD
+            if use_halley:
+                dD_abs2 = dD.real * dD.real + dD.imag * dD.imag
+                denom_h = 2.0 * dD * dD - D * ddD
+                if (
+                    _nb_isfinite_c(denom_h)
+                    and abs(denom_h) > 1e-300
+                    and (abs(D * ddD) < 0.8 * dD_abs2)
+                ):
+                    step = (2.0 * D * dD) / denom_h
+                else:
+                    step = step_n
+            else:
+                step = step_n
+            mag = abs(step)
+            if mag > 0.3:
+                step = step * (0.3 / mag)
+            trial = phi - step
+            Dt, dDt, ddDt, ct, st = _nb_edge_D_dD_ddD(trial, H1, H2, H3, H4)
+            if _nb_isfinite_c(Dt) and abs(Dt) < Dabs:
+                phi = trial
+                D = Dt
+                dD = dDt
+                ddD = ddDt
+                c = ct
+                s = st
+            else:
+                mag_n = abs(step_n)
+                if mag_n > 0.3:
+                    step_n = step_n * (0.3 / mag_n)
+                phi = phi - 0.5 * step_n
+                D, dD, ddD, c, s = _nb_edge_D_dD_ddD(phi, H1, H2, H3, H4)
+        return phi, c, s, dD, D
+
+    @_nb_njit(inline="always", fastmath=False)
+    def _nb_solve_edge_saddle_one(
+        a0i, a1i, cci, xsi, ysi, A1i, A2i, B1i, B2i, xoi, yoi,
+        phi_init_i, has_init, use_halley, newton_iters, tol,
+        has_prune, fsi, logAi, sa_re_i, k_val, prune_est_neper,
+    ):
+        X = xoi - xsi
+        Y = yoi - ysi
+        H1 = 4.0 * (a0i * A1i * A2i + a1i * B1i * B2i + cci * (A2i * B1i + B2i * A1i))
+        H2 = 2.0 * (
+            a0i * (A1i * A1i - A2i * A2i)
+            + a1i * (B1i * B1i - B2i * B2i)
+            + 2.0 * cci * (A1i * B1i - A2i * B2i)
+        )
+        H3 = 2.0 * (a0i * A1i * X + a1i * B1i * Y + cci * (A1i * Y + B1i * X))
+        H4 = -2.0 * (a0i * A2i * X + a1i * B2i * Y + cci * (A2i * Y + B2i * X))
+
+        # 改进 1：二阶 Citardauq 闭式初值
+        d0 = H4 - 0.5 * H1
+        d1 = H3 + H2
+        d2 = H1 - 0.5 * H4
+        disc = cmath.sqrt(d1 * d1 - 4.0 * d0 * d2)
+        if (d1.real * disc.real + d1.imag * disc.imag) < 0.0:
+            disc = -disc
+        denom_q = d1 + disc
+        quad_ok = False
+        phi_q = 0.0 + 0.0j
+        phi_q_abs = 1e9
+        if _nb_isfinite_c(denom_q) and abs(denom_q) > 1e-14:
+            phi_q = (-2.0 * d0) / denom_q
+            if _nb_isfinite_c(phi_q):
+                phi_q_abs = abs(phi_q)
+                if phi_q_abs < 0.35:
+                    quad_ok = True
+
+        # 改进 3：零三角函数前置物理衰减剪枝（f_est = f(0) + (1/6)*phi_q*(4*d0 + d1*phi_q)）
+        if has_prune and quad_ok and abs(sa_re_i) > 0.5:
+            dx0 = X + A1i
+            dy0 = Y + B1i
+            f0 = fsi - a0i * dx0 * dx0 - a1i * dy0 * dy0 - 2.0 * cci * dx0 * dy0
+            f_est = f0 + (1.0 / 6.0) * phi_q * (4.0 * d0 + d1 * phi_q)
+            re_fse_est = -k_val * f_est.imag
+            if math.isfinite(re_fse_est) and (logAi + re_fse_est < prune_est_neper):
+                st_code = np.uint8(3) if sa_re_i > 0.0 else np.uint8(4)
+                return phi_q, 1.0 + 0.0j, 0.0 + 0.0j, d1, st_code
+
+        # 改进 2：可选 2D 锚点 Chebyshev 延拓初值择优（|phi_q| < 0.20 直走二阶零额外三角；中/大偏角接管免 Cardano）
+        seed_src = np.uint8(0)
+        init_used = False
+        phi = 0.0 + 0.0j
+        D = 0.0 + 0.0j
+        dD = 0.0 + 0.0j
+        ddD = 0.0 + 0.0j
+        c = 1.0 + 0.0j
+        s = 0.0 + 0.0j
+        have_eval = False
+
+        if (
+            has_init
+            and ((not quad_ok) or (phi_q_abs >= 0.20))
+            and _nb_isfinite_c(phi_init_i)
+            and abs(phi_init_i.imag) < 2.6
+            and abs(phi_init_i.real) < 1.45
+        ):
+            Di, dDi, ddDi, ci, si = _nb_edge_D_dD_ddD(phi_init_i, H1, H2, H3, H4)
+            if _nb_isfinite_c(Di):
+                if quad_ok:
+                    Dq, dDq, ddDq, cq, sq = _nb_edge_D_dD_ddD(phi_q, H1, H2, H3, H4)
+                    if (not _nb_isfinite_c(Dq)) or (abs(Di) < abs(Dq)):
+                        phi, D, dD, ddD, c, s = phi_init_i, Di, dDi, ddDi, ci, si
+                        seed_src = np.uint8(1)
+                        init_used = True
+                    else:
+                        phi, D, dD, ddD, c, s = phi_q, Dq, dDq, ddDq, cq, sq
+                        seed_src = np.uint8(0)
+                    have_eval = True
+                else:
+                    H_scale = abs(H1) + abs(H2) + abs(H3) + abs(H4) + 1e-30
+                    if abs(Di) < 0.05 * H_scale:
+                        phi, D, dD, ddD, c, s = phi_init_i, Di, dDi, ddDi, ci, si
+                        seed_src = np.uint8(1)
+                        init_used = True
+                        have_eval = True
+
+        if not have_eval:
+            if quad_ok:
+                phi = phi_q
+                seed_src = np.uint8(0)
+            else:
+                phi = _nb_cardano_edge_seed(H1, H2, H3, H4)
+                seed_src = np.uint8(2)
+            D, dD, ddD, c, s = _nb_edge_D_dD_ddD(phi, H1, H2, H3, H4)
+
+        phi, c, s, dD, D = _nb_refine_edge_saddle(
+            phi, D, dD, ddD, c, s, H1, H2, H3, H4, use_halley, newton_iters, tol,
+        )
+
+        # 安全护栏：未充分收敛、越界或延拓大跳支时自动切回精确 Cardano 闭式初值重解
+        if seed_src != np.uint8(2):
+            retry_tol = 1e-9 if 1e-9 > 1e3 * tol else 1e3 * tol
+            bad_conv = (
+                (not _nb_isfinite_c(phi))
+                or (not _nb_isfinite_c(D))
+                or (abs(D) >= retry_tol)
+                or (abs(phi.imag) > 3.0)
+                or (abs(phi.real) > _PI)
+            )
+            if (not bad_conv) and init_used and (not quad_ok) and (abs(phi - phi_init_i) > 0.45):
+                bad_conv = True
+            if bad_conv:
+                phi_c = _nb_cardano_edge_seed(H1, H2, H3, H4)
+                Dc, dDc, ddDc, cc_t, sc_t = _nb_edge_D_dD_ddD(phi_c, H1, H2, H3, H4)
+                phi, c, s, dD, D = _nb_refine_edge_saddle(
+                    phi_c, Dc, dDc, ddDc, cc_t, sc_t, H1, H2, H3, H4, use_halley, newton_iters, tol,
+                )
+                seed_src = np.uint8(2)
+
+        if (not _nb_isfinite_c(phi)) or (abs(phi.imag) > 3.0) or (abs(phi.real) > _PI):
+            phi = 0.0 + 0.0j
+            c = 1.0 + 0.0j
+            s = 0.0 + 0.0j
+            dD = H3 + H2
+        return phi, c, s, dD, seed_src
+
+    @_nb_njit(nogil=True, fastmath=False, cache=True)
+    def _nb_solve_edge_saddle_serial(
+        a0, a1, cc, xs, ys, A1, A2, B1, B2, xo, yo,
+        phi_init, has_init, use_halley, newton_iters, tol,
+        has_prune, fs, logA, sa_re, k_val, prune_est_neper,
+        phi_out, c_out, s_out, dD_out, status_out,
+    ):
+        n = a0.shape[0]
+        for i in range(n):
+            pi_i = phi_init[i] if has_init else (0.0 + 0.0j)
+            fsi = fs[i] if has_prune else (0.0 + 0.0j)
+            lAi = logA[i] if has_prune else 0.0
+            sai = sa_re[i] if has_prune else 0.0
+            phi_v, c_v, s_v, dD_v, st_v = _nb_solve_edge_saddle_one(
+                a0[i], a1[i], cc[i], xs[i], ys[i],
+                A1[i], A2[i], B1[i], B2[i], xo[i], yo[i],
+                pi_i, has_init, use_halley, newton_iters, tol,
+                has_prune, fsi, lAi, sai, k_val, prune_est_neper,
+            )
+            phi_out[i] = phi_v
+            c_out[i] = c_v
+            s_out[i] = s_v
+            dD_out[i] = dD_v
+            status_out[i] = st_v
+
+    @_nb_njit(parallel=True, fastmath=False, cache=True)
+    def _nb_solve_edge_saddle_parallel(
+        a0, a1, cc, xs, ys, A1, A2, B1, B2, xo, yo,
+        phi_init, has_init, use_halley, newton_iters, tol,
+        has_prune, fs, logA, sa_re, k_val, prune_est_neper,
+        phi_out, c_out, s_out, dD_out, status_out,
+    ):
+        n = a0.shape[0]
+        for i in _nb_prange(n):
+            pi_i = phi_init[i] if has_init else (0.0 + 0.0j)
+            fsi = fs[i] if has_prune else (0.0 + 0.0j)
+            lAi = logA[i] if has_prune else 0.0
+            sai = sa_re[i] if has_prune else 0.0
+            phi_v, c_v, s_v, dD_v, st_v = _nb_solve_edge_saddle_one(
+                a0[i], a1[i], cc[i], xs[i], ys[i],
+                A1[i], A2[i], B1[i], B2[i], xo[i], yo[i],
+                pi_i, has_init, use_halley, newton_iters, tol,
+                has_prune, fsi, lAi, sai, k_val, prune_est_neper,
+            )
+            phi_out[i] = phi_v
+            c_out[i] = c_v
+            s_out[i] = s_v
+            dD_out[i] = dD_v
+            status_out[i] = st_v
+
+    @_nb_njit(inline="always", fastmath=False)
+    def _nb_fbar_circ_one(
+        x, y, Sx, Sy, Sz, k1, k2,
+        c00, c01, c02, c10, c11, c12, c20, c21, c22,
+        Lb, zi0, zi1, zi2, H0_x, H0_y, Ht0, Ht1, Ht2,
+        inc_long, dual_active, fac,
+    ):
+        k1x = k1 * x
+        k2y = k2 * y
+        zp = -0.5 * (k1x * x + k2y * y)
+        xi = c00 * x + c01 * y + c02 * zp
+        yi = c10 * x + c11 * y + c12 * zp
+        zi = c20 * x + c21 * y + c22 * zp
+        Qz = 1.0 / (Lb + zi)
+        amp = Lb * Qz
+        if inc_long:
+            h_dot_r = (H0_x * xi + H0_y * yi) if dual_active else (H0_x * xi)
+            q_hr = -(amp * Qz) * h_dot_r
+            Hm0 = amp * Ht0 + q_hr * zi0
+            Hm1 = amp * Ht1 + q_hr * zi1
+            Hm2 = amp * Ht2 + q_hr * zi2
+        else:
+            Hm0 = amp * Ht0
+            Hm1 = amp * Ht1
+            Hm2 = amp * Ht2
+        J0 = k2y * Hm2 - Hm1
+        J1 = Hm0 - k1x * Hm2
+        J2 = k1x * Hm1 - k2y * Hm0
+        sdj = Sx * J0 + Sy * J1 + Sz * J2
+        return fac * (sdj * Sx - J0), fac * (sdj * Sy - J1), fac * (sdj * Sz - J2)
+
+    @_nb_njit(nogil=True, fastmath=False, cache=True)
+    def _nb_fbar_flat_circ_serial(
+        x, y, Sl_p, m_idx, scale_factor, has_scale, fbar_scale,
+        kappa1, kappa2, C, Lb, zi0, zi1, zi2, H0_x, H0_y, Ht0, Ht1, Ht2,
+        inc_long, dual_active, out,
+    ):
+        n = x.shape[0]
+        for i in range(n):
+            m = m_idx[i]
+            fac = (fbar_scale * scale_factor[i]) if has_scale else fbar_scale
+            o0, o1, o2 = _nb_fbar_circ_one(
+                x[i], y[i], Sl_p[i, 0], Sl_p[i, 1], Sl_p[i, 2],
+                kappa1[m], kappa2[m],
+                C[m, 0, 0], C[m, 0, 1], C[m, 0, 2],
+                C[m, 1, 0], C[m, 1, 1], C[m, 1, 2],
+                C[m, 2, 0], C[m, 2, 1], C[m, 2, 2],
+                Lb[m], zi0[m], zi1[m], zi2[m],
+                H0_x[m], H0_y[m], Ht0[m], Ht1[m], Ht2[m],
+                inc_long, dual_active, fac,
+            )
+            out[i, 0] = o0
+            out[i, 1] = o1
+            out[i, 2] = o2
+
+    @_nb_njit(parallel=True, fastmath=False, cache=True)
+    def _nb_fbar_flat_circ_parallel(
+        x, y, Sl_p, m_idx, scale_factor, has_scale, fbar_scale,
+        kappa1, kappa2, C, Lb, zi0, zi1, zi2, H0_x, H0_y, Ht0, Ht1, Ht2,
+        inc_long, dual_active, out,
+    ):
+        n = x.shape[0]
+        for i in _nb_prange(n):
+            m = m_idx[i]
+            fac = (fbar_scale * scale_factor[i]) if has_scale else fbar_scale
+            o0, o1, o2 = _nb_fbar_circ_one(
+                x[i], y[i], Sl_p[i, 0], Sl_p[i, 1], Sl_p[i, 2],
+                kappa1[m], kappa2[m],
+                C[m, 0, 0], C[m, 0, 1], C[m, 0, 2],
+                C[m, 1, 0], C[m, 1, 1], C[m, 1, 2],
+                C[m, 2, 0], C[m, 2, 1], C[m, 2, 2],
+                Lb[m], zi0[m], zi1[m], zi2[m],
+                H0_x[m], H0_y[m], Ht0[m], Ht1[m], Ht2[m],
+                inc_long, dual_active, fac,
+            )
+            out[i, 0] = o0
+            out[i, 1] = o1
+            out[i, 2] = o2
+
+    @_nb_njit(inline="always", fastmath=False)
+    def _nb_sa_taylor_one(u_s, v_s, a0, a1, cc, den, jac, m00, m01, m10, m11, k_val):
+        rho_1s = _nb_srep(u_s * u_s + v_s * v_s)
+        rho_nz = abs(rho_1s) > 1e-14
+        if rho_nz:
+            cos_psi = u_s / rho_1s
+            sin_psi = v_s / rho_1s
+        else:
+            cos_psi = 1.0 + 0.0j
+            sin_psi = 0.0 + 0.0j
+        X_phi = -m00 * sin_psi + m01 * cos_psi
+        Y_phi = -m10 * sin_psi + m11 * cos_psi
+        gpp_phi_s = -2.0 * (a0 * X_phi * X_phi + 2.0 * cc * X_phi * Y_phi + a1 * Y_phi * Y_phi)
+        gpp_rho = (4.0 * jac * jac * den) / gpp_phi_s
+        sa_t = _nb_srep(complex(0.0, -0.5 * k_val) * gpp_rho) * (1.0 - rho_1s)
+        return rho_1s, sa_t
+
+    @_nb_njit(nogil=True, fastmath=False, cache=True)
+    def _nb_edge_sa_taylor_serial(
+        u_s, v_s, a0, a1, cc, den, jac, Mmat, m_glob, k_val, rho_out, sa_t_out, sa_re_out,
+    ):
+        n = u_s.shape[0]
+        for i in range(n):
+            m = m_glob[i]
+            r1s, sat = _nb_sa_taylor_one(
+                u_s[i], v_s[i], a0[i], a1[i], cc[i], den[i], jac[i],
+                Mmat[m, 0, 0], Mmat[m, 0, 1], Mmat[m, 1, 0], Mmat[m, 1, 1], k_val,
+            )
+            rho_out[i] = r1s
+            sa_t_out[i] = sat
+            sa_re_out[i] = sat.real if math.isfinite(sat.real) else 0.0
+
+    @_nb_njit(parallel=True, fastmath=False, cache=True)
+    def _nb_edge_sa_taylor_parallel(
+        u_s, v_s, a0, a1, cc, den, jac, Mmat, m_glob, k_val, rho_out, sa_t_out, sa_re_out,
+    ):
+        n = u_s.shape[0]
+        for i in _nb_prange(n):
+            m = m_glob[i]
+            r1s, sat = _nb_sa_taylor_one(
+                u_s[i], v_s[i], a0[i], a1[i], cc[i], den[i], jac[i],
+                Mmat[m, 0, 0], Mmat[m, 0, 1], Mmat[m, 1, 0], Mmat[m, 1, 1], k_val,
+            )
+            rho_out[i] = r1s
+            sa_t_out[i] = sat
+            sa_re_out[i] = sat.real if math.isfinite(sat.real) else 0.0
+
+    @_nb_njit(inline="always", fastmath=False)
+    def _nb_edge_post_one(
+        a0i, a1i, cci, xsi, ysi, fsi, re_fsi, xoi, yoi,
+        A1i, A2i, B1i, B2i, jaci, ci, si, gpp_i,
+        rho_i, sa_ti, logAi, st_i, k_val, taylor_thresh, has_prune, prune_neper,
+    ):
+        # 已在前置阶段剪枝的边缘对直接零计算跳过
+        if st_i >= np.uint8(3):
+            return (
+                0.0 + 0.0j, 0.0 + 0.0j, 0.0 + 0.0j, 0.0 + 0.0j,
+                0.0 + 0.0j, 0.0 + 0.0j, 0.0 + 0.0j, -1e9,
+                np.uint8(0), np.uint8(0), np.uint8(0), np.uint8(0), np.uint8(0), st_i,
+            )
+        Xr = A1i * ci + A2i * si
+        Yr = B1i * ci + B2i * si
+        xe = xoi + Xr
+        ye = yoi + Yr
+        dxe = xe - xsi
+        dye = ye - ysi
+        fxe = -2.0 * (a0i * dxe + cci * dye)
+        fye = -2.0 * (a1i * dye + cci * dxe)
+        gpd = fxe * Xr + fye * Yr
+        f_se = fsi - a0i * dxe * dxe - a1i * dye * dye - 2.0 * cci * dxe * dye
+        re_fse = -k_val * f_se.imag
+        stokes = (not math.isfinite(re_fse)) or (re_fse > 0.5)
+        if stokes:
+            return (
+                xe, ye, f_se, 0.0 + 0.0j, 0.0 + 0.0j, 0.0 + 0.0j, 0.0 + 0.0j, re_fse,
+                np.uint8(1), np.uint8(0), np.uint8(0), np.uint8(0), np.uint8(0), st_i,
+            )
+        # 精确后置物理剪枝（覆盖 |phi| >= 0.35 未被前置剪枝的死区边缘对，跳过 _fbar_flat 与 wofz）
+        if has_prune and abs(sa_ti.real) > 0.5 and (logAi + re_fse < prune_neper):
+            if (sa_ti.real < 0.0) or (re_fsi < 50.0):
+                st_new = np.uint8(3) if sa_ti.real > 0.0 else np.uint8(4)
+                return (
+                    xe, ye, f_se, 0.0 + 0.0j, 0.0 + 0.0j, 0.0 + 0.0j, 0.0 + 0.0j, re_fse,
+                    np.uint8(0), np.uint8(0), np.uint8(0), np.uint8(0), np.uint8(0), st_new,
+                )
+        coef_d = jaci / (complex(0.0, k_val) * gpd)
+        if not _nb_isfinite_c(coef_d):
+            coef_d = 0.0 + 0.0j
+        denom_t = _nb_spim(complex(0.0, k_val) * gpp_i)
+        tail_d = (complex(0.0, _SQRT2PI) * cmath.exp(complex(0.0, k_val) * f_se)) / denom_t
+        if not _nb_isfinite_c(tail_d):
+            tail_d = 0.0 + 0.0j
+        diff_fac = coef_d * tail_d
+        live_d = np.uint8(1) if (_nb_isfinite_c(diff_fac) and (diff_fac != 0.0) and (re_fse > -45.0)) else np.uint8(0)
+
+        sa_exact = cmath.sqrt(complex(0.0, k_val) * (fsi - f_se))
+        if sa_exact.real * sa_ti.real < 0.0:
+            sa_exact = -sa_exact
+        use_t = (abs(sa_exact) < taylor_thresh) and (abs(rho_i) > 1e-14)
+        Sa = sa_ti if use_t else sa_exact
+        z_w = (1j * Sa) if (Sa.real > 0.0) else (-1j * Sa)
+        exp_diff = (-Sa * Sa) if use_t else (complex(0.0, k_val) * (f_se - fsi))
+        need_base = np.uint8(1) if (((re_fsi >= 50.0) or (re_fsi <= -45.0)) and (re_fse > -45.0)) else np.uint8(0)
+        ring_c = np.uint8(1) if ((abs(k_val * gpp_i) < 2.0) and (abs(rho_i) < 0.5) and (re_fse > -45.0)) else np.uint8(0)
+        use_t_u8 = np.uint8(1) if use_t else np.uint8(0)
+        return (
+            xe, ye, f_se, diff_fac, Sa, z_w, exp_diff, re_fse,
+            np.uint8(0), live_d, need_base, ring_c, use_t_u8, st_i,
+        )
+
+    @_nb_njit(nogil=True, fastmath=False, cache=True)
+    def _nb_edge_post_saddle_serial(
+        a0, a1, cc, xs, ys, fs, re_fs, xo, yo, A1, A2, B1, B2, jac,
+        c_e, s_e, gpp_e, rho_1s, sa_t, logA, status,
+        k_val, taylor_thresh, has_prune, prune_neper,
+        xe_o, ye_o, fse_o, dfac_o, Sa_o, zw_o, ediff_o, refse_o,
+        stokes_o, lived_o, nbase_o, ring_o, uset_o,
+    ):
+        n = a0.shape[0]
+        for i in range(n):
+            (
+                xe, ye, f_se, dfac, Sa, zw, ediff, refse,
+                st_bad, ld, nb, rc, ut, st_new,
+            ) = _nb_edge_post_one(
+                a0[i], a1[i], cc[i], xs[i], ys[i], fs[i], re_fs[i],
+                xo[i], yo[i], A1[i], A2[i], B1[i], B2[i], jac[i],
+                c_e[i], s_e[i], gpp_e[i], rho_1s[i], sa_t[i], logA[i], status[i],
+                k_val, taylor_thresh, has_prune, prune_neper,
+            )
+            xe_o[i] = xe; ye_o[i] = ye; fse_o[i] = f_se; dfac_o[i] = dfac
+            Sa_o[i] = Sa; zw_o[i] = zw; ediff_o[i] = ediff; refse_o[i] = refse
+            stokes_o[i] = st_bad; lived_o[i] = ld; nbase_o[i] = nb
+            ring_o[i] = rc; uset_o[i] = ut; status[i] = st_new
+
+    @_nb_njit(parallel=True, fastmath=False, cache=True)
+    def _nb_edge_post_saddle_parallel(
+        a0, a1, cc, xs, ys, fs, re_fs, xo, yo, A1, A2, B1, B2, jac,
+        c_e, s_e, gpp_e, rho_1s, sa_t, logA, status,
+        k_val, taylor_thresh, has_prune, prune_neper,
+        xe_o, ye_o, fse_o, dfac_o, Sa_o, zw_o, ediff_o, refse_o,
+        stokes_o, lived_o, nbase_o, ring_o, uset_o,
+    ):
+        n = a0.shape[0]
+        for i in _nb_prange(n):
+            (
+                xe, ye, f_se, dfac, Sa, zw, ediff, refse,
+                st_bad, ld, nb, rc, ut, st_new,
+            ) = _nb_edge_post_one(
+                a0[i], a1[i], cc[i], xs[i], ys[i], fs[i], re_fs[i],
+                xo[i], yo[i], A1[i], A2[i], B1[i], B2[i], jac[i],
+                c_e[i], s_e[i], gpp_e[i], rho_1s[i], sa_t[i], logA[i], status[i],
+                k_val, taylor_thresh, has_prune, prune_neper,
+            )
+            xe_o[i] = xe; ye_o[i] = ye; fse_o[i] = f_se; dfac_o[i] = dfac
+            Sa_o[i] = Sa; zw_o[i] = zw; ediff_o[i] = ediff; refse_o[i] = refse
+            stokes_o[i] = st_bad; lived_o[i] = ld; nbase_o[i] = nb
+            ring_o[i] = rc; uset_o[i] = ut; status[i] = st_new
+
+    @_nb_njit(inline="always", fastmath=False)
+    def _nb_edge_combine_one(
+        Pr_p, Pd_p, Sa_i, W_i, ediff_i, pr_se_nb_p, has_nb_i, st_i, stokes_i, pole_eps, i, Ps_out,
+    ):
+        if st_i == np.uint8(3):
+            Ps_out[i, 0] = Pr_p[i, 0]
+            Ps_out[i, 1] = Pr_p[i, 1]
+            Ps_out[i, 2] = Pr_p[i, 2]
+            return
+        if st_i == np.uint8(4) or stokes_i != np.uint8(0):
+            Ps_out[i, 0] = 0.0 + 0.0j
+            Ps_out[i, 1] = 0.0 + 0.0j
+            Ps_out[i, 2] = 0.0 + 0.0j
+            return
+        if has_nb_i != np.uint8(0):
+            p0 = pr_se_nb_p[i, 0]
+            p1 = pr_se_nb_p[i, 1]
+            p2 = pr_se_nb_p[i, 2]
+        else:
+            er = ediff_i.real
+            if er < -700.0:
+                er = -700.0
+            elif er > 50.0:
+                er = 50.0
+            ef = cmath.exp(complex(er, ediff_i.imag))
+            p0 = Pr_p[i, 0] * ef
+            p1 = Pr_p[i, 1] * ef
+            p2 = Pr_p[i, 2] * ef
+        if not _nb_isfinite_c(p0):
+            p0 = 0.0 + 0.0j
+        if not _nb_isfinite_c(p1):
+            p1 = 0.0 + 0.0j
+        if not _nb_isfinite_c(p2):
+            p2 = 0.0 + 0.0j
+        ws = W_i if _nb_isfinite_c(W_i) else (0.0 + 0.0j)
+        c_erfc = 0.5 * ws
+        pos_re = Sa_i.real > 0.0
+        te0 = c_erfc * p0; te1 = c_erfc * p1; te2 = c_erfc * p2
+        if pos_re:
+            ph0 = Pr_p[i, 0] - te0; ph1 = Pr_p[i, 1] - te1; ph2 = Pr_p[i, 2] - te2
+        else:
+            ph0 = te0; ph1 = te1; ph2 = te2
+        if abs(Sa_i) < pole_eps:
+            Ps_out[i, 0] = ph0; Ps_out[i, 1] = ph1; Ps_out[i, 2] = ph2
+            return
+        c_pole = 1.0 / (2.0 * _SQRTPI * Sa_i)
+        pd0 = Pd_p[i, 0] if _nb_isfinite_c(Pd_p[i, 0]) else (0.0 + 0.0j)
+        pd1 = Pd_p[i, 1] if _nb_isfinite_c(Pd_p[i, 1]) else (0.0 + 0.0j)
+        pd2 = Pd_p[i, 2] if _nb_isfinite_c(Pd_p[i, 2]) else (0.0 + 0.0j)
+        l0 = ph0 + c_pole * p0 + pd0
+        l1 = ph1 + c_pole * p1 + pd1
+        l2 = ph2 + c_pole * p2 + pd2
+        if _nb_isfinite_c(l0) and _nb_isfinite_c(l1) and _nb_isfinite_c(l2):
+            Ps_out[i, 0] = l0; Ps_out[i, 1] = l1; Ps_out[i, 2] = l2
+        else:
+            Ps_out[i, 0] = ph0; Ps_out[i, 1] = ph1; Ps_out[i, 2] = ph2
+
+    @_nb_njit(nogil=True, fastmath=False, cache=True)
+    def _nb_edge_combine_serial(
+        Pr_p, Pd_p, Sa, W_sa, ediff, pr_se_nb, has_nb, status, stokes_bad, pole_eps, Ps_out,
+    ):
+        n = Sa.shape[0]
+        for i in range(n):
+            _nb_edge_combine_one(
+                Pr_p, Pd_p, Sa[i], W_sa[i], ediff[i], pr_se_nb, has_nb[i], status[i], stokes_bad[i], pole_eps, i, Ps_out,
+            )
+
+    @_nb_njit(parallel=True, fastmath=False, cache=True)
+    def _nb_edge_combine_parallel(
+        Pr_p, Pd_p, Sa, W_sa, ediff, pr_se_nb, has_nb, status, stokes_bad, pole_eps, Ps_out,
+    ):
+        n = Sa.shape[0]
+        for i in _nb_prange(n):
+            _nb_edge_combine_one(
+                Pr_p, Pd_p, Sa[i], W_sa[i], ediff[i], pr_se_nb, has_nb[i], status[i], stokes_bad[i], pole_eps, i, Ps_out,
+            )
+
+
+def _run_nb_par_or_ser(par_fn, ser_fn, n_items: int, args: tuple, min_par: int = 1024):
+    """线程安全调度 Numba 并行/串行核：单调用满核并行，多线程并发时无锁走 nogil 串行核。"""
+    nw = _resolve_farfield_threads()
+    if nw > 1 and n_items >= min_par and _NUMBA_PAR_LOCK.acquire(blocking=False):
+        try:
+            _nb_set_threads(max(1, min(nw, _NUMBA_MAX_THREADS)))
+            par_fn(*args)
+        finally:
+            _NUMBA_PAR_LOCK.release()
+    else:
+        ser_fn(*args)
 
 
 def _solve_edge_saddle_active(
     a0, a1, cc, xs, ys, A1, A2, B1, B2, xo, yo,
     newton_iters: int = 12, tol: float = 1e-12,
     return_trig: bool = False,
+    phi_init: np.ndarray | None = None,
+    use_halley: bool = True,
+    use_numba: bool = True,
+    prune_fs: np.ndarray | None = None,
+    prune_logA: np.ndarray | None = None,
+    prune_sa_re: np.ndarray | None = None,
+    prune_k: float = 0.0,
+    prune_est_neper: float = -1e30,
+    return_status: bool = False,
 ):
-    """近缘零 Cardano 切线初值 + 4 系数三角傅里叶活动掩码阻尼复牛顿迭代求解边缘鞍点 phi1se。
+    """二阶 Citardauq 初值 + 三阶 Halley 迭代 + 可选 2D 延拓/前置剪枝 + Numba 寄存器融合核求解边缘鞍点 phi1se。
 
-    由于边缘局部坐标已将 φ=0 对齐至波束中心 O_m 的最近口径边缘点，对大/中等电尺寸口径恒有
-    |φ_1se| ~ O(w/a) << 1，先以一阶线性切线初值 φ^(0) = -(H4 - H1/2)/(H3 + H2) 启动牛顿迭代
-    （典型仅需 2 步即达 1e-13 机器精度，省去 100% 复三次方程 Cardano 求根开销）；对极少数
-    大偏角/强曲率对（|φ^(0)| >= 0.35 或残差未达标）自动回退至精确 Cardano 闭式初值。
+    算法层次（均保留精确 Cardano 闭式回退安全护栏，精度与纯 Cardano+Newton 达 < 1e-11 一致）：
+    1. 二阶泰勒 Citardauq 闭式初值 φ_quad = -2·d0 / (d1 + √(d1² - 4·d0·d2))（O(|φ|^3) 精度）；
+    2. 三阶立方收敛 Halley 迭代 Δφ = 2·D·D' / (2·D'² - D·D'')（复用 c, s, c2, s2 零额外三角计算，
+       大/中等口径典型 1 步即达 1e-14 机器精度；非单调时自动回落阻尼牛顿）；
+    3. 可选 2D 稀疏锚点 Chebyshev 延拓初值 `phi_init`（与 φ_quad 残差择优，大偏角/宽角场景直接跳过 Cardano）；
+    4. 可选前置物理衰减剪枝（利用 f_est = f(0) + (1/6)·φ_q·(4·d0 + d1·φ_q) 在零三角计算下跳过死区边缘对）；
+    5. Numba 零分配并行寄存器融合核（无 Numba 或 `use_numba=False` 自动无缝回退至等价纯 NumPy 实现）。
     """
+    a0_c = np.ascontiguousarray(a0, dtype=np.complex128)
+    n = a0_c.size
+    if n == 0:
+        emp_c = np.empty(0, dtype=np.complex128)
+        emp_s = np.empty(0, dtype=np.uint8)
+        if return_trig and return_status:
+            return emp_c, emp_c, emp_c, emp_c, emp_s
+        if return_trig:
+            return emp_c, emp_c, emp_c, emp_c
+        if return_status:
+            return emp_c, emp_s
+        return emp_c
+
+    has_init = phi_init is not None
+    has_prune = (
+        (prune_fs is not None)
+        and (prune_logA is not None)
+        and (prune_sa_re is not None)
+        and math.isfinite(float(prune_est_neper))
+        and (float(prune_k) > 0.0)
+    )
+
+    if use_numba and _HAS_NUMBA:
+        a1_c = np.ascontiguousarray(a1, dtype=np.complex128)
+        cc_c = np.ascontiguousarray(cc, dtype=np.complex128)
+        xs_c = np.ascontiguousarray(xs, dtype=np.complex128)
+        ys_c = np.ascontiguousarray(ys, dtype=np.complex128)
+        A1_f = np.ascontiguousarray(A1, dtype=np.float64)
+        A2_f = np.ascontiguousarray(A2, dtype=np.float64)
+        B1_f = np.ascontiguousarray(B1, dtype=np.float64)
+        B2_f = np.ascontiguousarray(B2, dtype=np.float64)
+        xo_f = np.ascontiguousarray(xo, dtype=np.float64)
+        yo_f = np.ascontiguousarray(yo, dtype=np.float64)
+        pi_c = np.ascontiguousarray(phi_init, dtype=np.complex128) if has_init else np.empty(1, dtype=np.complex128)
+        fs_c = np.ascontiguousarray(prune_fs, dtype=np.complex128) if has_prune else np.empty(1, dtype=np.complex128)
+        lA_f = np.ascontiguousarray(prune_logA, dtype=np.float64) if has_prune else np.empty(1, dtype=np.float64)
+        sa_f = np.ascontiguousarray(prune_sa_re, dtype=np.float64) if has_prune else np.empty(1, dtype=np.float64)
+
+        phi_out = np.empty(n, dtype=np.complex128)
+        c_out = np.empty(n, dtype=np.complex128)
+        s_out = np.empty(n, dtype=np.complex128)
+        dD_out = np.empty(n, dtype=np.complex128)
+        status_out = np.empty(n, dtype=np.uint8)
+
+        _run_nb_par_or_ser(
+            _nb_solve_edge_saddle_parallel,
+            _nb_solve_edge_saddle_serial,
+            n,
+            (
+                a0_c, a1_c, cc_c, xs_c, ys_c, A1_f, A2_f, B1_f, B2_f, xo_f, yo_f,
+                pi_c, bool(has_init), bool(use_halley), int(newton_iters), float(tol),
+                bool(has_prune), fs_c, lA_f, sa_f, float(prune_k), float(prune_est_neper),
+                phi_out, c_out, s_out, dD_out, status_out,
+            ),
+            min_par=512,
+        )
+        if return_trig and return_status:
+            return phi_out, c_out, s_out, dD_out, status_out
+        if return_trig:
+            return phi_out, c_out, s_out, dD_out
+        if return_status:
+            return phi_out, status_out
+        return phi_out
+
+    # 纯 NumPy 等价回退路径（完整支持二阶 Citardauq + 三阶 Halley + 延拓初值 + 前置物理剪枝）
     X, Y = xo - xs, yo - ys
     H1 = 4.0 * (a0 * A1 * A2 + a1 * B1 * B2 + cc * (A2 * B1 + B2 * A1))
     H2 = 2.0 * (a0 * (A1 ** 2 - A2 ** 2) + a1 * (B1 ** 2 - B2 ** 2)
@@ -287,38 +1168,135 @@ def _solve_edge_saddle_active(
     H3 = 2.0 * (a0 * A1 * X + a1 * B1 * Y + cc * (A1 * Y + B1 * X))
     H4 = -2.0 * (a0 * A2 * X + a1 * B2 * Y + cc * (A2 * Y + B2 * X))
 
-    with np.errstate(all="ignore"):
-        d0 = H4 - 0.5 * H1
-        dp0 = H3 + H2
-        ok_dp = np.abs(dp0) > 1e-14
-        phi_lin = np.where(ok_dp, -d0 / np.where(ok_dp, dp0, 1.0 + 0.0j), np.nan)
-        use_lin = np.isfinite(phi_lin) & (np.abs(phi_lin) < 0.35)
+    phi_q, d0, d1, _ = _quadratic_edge_seed(H1, H2, H3, H4)
+    phi_q_abs = np.abs(phi_q)
+    quad_ok = np.isfinite(phi_q) & (phi_q_abs < 0.35)
+    status_out = np.zeros(n, dtype=np.uint8)
 
-    if np.all(use_lin):
-        phi = phi_lin
+    # 改进 3：前置物理衰减剪枝
+    pruned_mask = np.zeros(n, dtype=bool)
+    if has_prune:
+        with np.errstate(all="ignore"):
+            cand_p = quad_ok & (np.abs(prune_sa_re) > 0.5)
+            if np.any(cand_p):
+                dx0 = X[cand_p] + A1[cand_p]
+                dy0 = Y[cand_p] + B1[cand_p]
+                f0 = (
+                    prune_fs[cand_p]
+                    - a0[cand_p] * dx0 * dx0
+                    - a1[cand_p] * dy0 * dy0
+                    - 2.0 * cc[cand_p] * dx0 * dy0
+                )
+                f_est = f0 + (1.0 / 6.0) * phi_q[cand_p] * (4.0 * d0[cand_p] + d1[cand_p] * phi_q[cand_p])
+                re_est = -float(prune_k) * np.imag(f_est)
+                hit = np.isfinite(re_est) & ((prune_logA[cand_p] + re_est) < float(prune_est_neper))
+                if np.any(hit):
+                    p_idx = np.where(cand_p)[0][hit]
+                    pruned_mask[p_idx] = True
+                    status_out[p_idx] = np.where(prune_sa_re[p_idx] > 0.0, np.uint8(3), np.uint8(4))
+
+    active_mask = ~pruned_mask
+    if not np.any(active_mask):
+        phi = phi_q.copy()
+        c_out = np.ones(n, dtype=np.complex128)
+        s_out = np.zeros(n, dtype=np.complex128)
+        dD_out = np.asarray(d1, dtype=np.complex128)
+        if return_trig and return_status:
+            return phi, c_out, s_out, dD_out, status_out
+        if return_trig:
+            return phi, c_out, s_out, dD_out
+        if return_status:
+            return phi, status_out
+        return phi
+
+    # 选择初值：二阶 Citardauq vs 延拓初值 phi_init vs Cardano
+    phi_seed = np.empty(n, dtype=np.complex128)
+    seed_src = np.zeros(n, dtype=np.uint8)
+    use_non_cardano = np.zeros(n, dtype=bool)
+    init_used = np.zeros(n, dtype=bool)
+
+    if has_init:
+        pi_arr = np.asarray(phi_init, dtype=np.complex128)
+        init_valid = (
+            active_mask
+            & ((~quad_ok) | (phi_q_abs >= 0.20))
+            & np.isfinite(pi_arr)
+            & (np.abs(np.imag(pi_arr)) < 2.6)
+            & (np.abs(np.real(pi_arr)) < 1.45)
+        )
+        with np.errstate(all="ignore"):
+            if np.any(init_valid):
+                iv_idx = np.where(init_valid)[0]
+                D_i, _, _, _ = _edge_D_dD_H(pi_arr[iv_idx], H1[iv_idx], H2[iv_idx], H3[iv_idx], H4[iv_idx])
+                ok_Di = np.isfinite(D_i)
+                q_iv = quad_ok[iv_idx]
+                pick_init = np.zeros(iv_idx.size, dtype=bool)
+                if np.any(q_iv):
+                    qi_pos = np.where(q_iv)[0]
+                    qi_g = iv_idx[qi_pos]
+                    D_q, _, _, _ = _edge_D_dD_H(phi_q[qi_g], H1[qi_g], H2[qi_g], H3[qi_g], H4[qi_g])
+                    pick_init[qi_pos] = ok_Di[qi_pos] & ((~np.isfinite(D_q)) | (np.abs(D_i[qi_pos]) < np.abs(D_q)))
+                nq_iv = ~q_iv
+                if np.any(nq_iv):
+                    nqi_pos = np.where(nq_iv)[0]
+                    nqi_g = iv_idx[nqi_pos]
+                    H_scale = np.abs(H1[nqi_g]) + np.abs(H2[nqi_g]) + np.abs(H3[nqi_g]) + np.abs(H4[nqi_g]) + 1e-30
+                    pick_init[nqi_pos] = ok_Di[nqi_pos] & (np.abs(D_i[nqi_pos]) < 0.05 * H_scale)
+                chosen_i = iv_idx[pick_init]
+                phi_seed[chosen_i] = pi_arr[chosen_i]
+                seed_src[chosen_i] = np.uint8(1)
+                init_used[chosen_i] = True
+                use_non_cardano[chosen_i] = True
+
+    use_q_final = active_mask & (~init_used) & quad_ok
+    phi_seed[use_q_final] = phi_q[use_q_final]
+    seed_src[use_q_final] = np.uint8(0)
+    use_non_cardano[use_q_final] = True
+
+    need_c = active_mask & (~use_non_cardano)
+    if np.any(need_c):
+        phi_seed[need_c] = _cardano_edge_seed(H1[need_c], H2[need_c], H3[need_c], H4[need_c])
+        seed_src[need_c] = np.uint8(2)
+
+    loop_fn = _halley_edge_saddle_loop if use_halley else _newton_edge_saddle_loop
+    if np.all(active_mask):
+        phi, c_out, s_out, dD_out, D_out = loop_fn(
+            phi_seed, H1, H2, H3, H4, newton_iters=newton_iters, tol=tol,
+        )
+        status_out[:] = seed_src
     else:
-        phi = np.empty_like(H1, dtype=np.complex128)
-        phi[use_lin] = phi_lin[use_lin]
-        need_c = ~use_lin
-        phi[need_c] = _cardano_edge_seed(H1[need_c], H2[need_c], H3[need_c], H4[need_c])
+        phi = phi_q.copy()
+        c_out = np.ones(n, dtype=np.complex128)
+        s_out = np.zeros(n, dtype=np.complex128)
+        dD_out = np.asarray(d1, dtype=np.complex128).copy()
+        D_out = np.zeros(n, dtype=np.complex128)
+        a_idx = np.where(active_mask)[0]
+        phi_a, c_a, s_a, dD_a, D_a = loop_fn(
+            phi_seed[a_idx], H1[a_idx], H2[a_idx], H3[a_idx], H4[a_idx],
+            newton_iters=newton_iters, tol=tol,
+        )
+        phi[a_idx] = phi_a
+        c_out[a_idx] = c_a
+        s_out[a_idx] = s_a
+        dD_out[a_idx] = dD_a
+        D_out[a_idx] = D_a
+        status_out[a_idx] = seed_src[a_idx]
 
-    phi, c_out, s_out, dD_out, D_out = _newton_edge_saddle_loop(
-        phi, H1, H2, H3, H4, newton_iters=newton_iters, tol=tol,
-    )
-
-    # 安全护栏：若极少数由线性切线初值启动的对未充分收敛或跳支，自动切回精确 Cardano 初值重解
-    if np.any(use_lin):
-        retry = use_lin & (
+    # 安全护栏：若极少数由非 Cardano 初值启动的对未充分收敛或跳支，自动切回精确 Cardano 初值重解
+    if np.any(use_non_cardano):
+        retry = use_non_cardano & (
             (~np.isfinite(phi))
             | (~np.isfinite(D_out))
             | (np.abs(D_out) >= max(1e-9, 1e3 * tol))
             | (np.abs(np.imag(phi)) > 3.0)
             | (np.abs(np.real(phi)) > _PI)
         )
+        if has_init and np.any(init_used & (~quad_ok)):
+            retry = retry | (init_used & (~quad_ok) & (np.abs(phi - np.asarray(phi_init, dtype=np.complex128)) > 0.45))
         if np.any(retry):
             r_idx = np.where(retry)[0]
             phi_c = _cardano_edge_seed(H1[r_idx], H2[r_idx], H3[r_idx], H4[r_idx])
-            phi_r, c_r, s_r, dD_r, _ = _newton_edge_saddle_loop(
+            phi_r, c_r, s_r, dD_r, _ = loop_fn(
                 phi_c, H1[r_idx], H2[r_idx], H3[r_idx], H4[r_idx],
                 newton_iters=newton_iters, tol=tol,
             )
@@ -329,16 +1307,21 @@ def _solve_edge_saddle_active(
             c_out[r_idx] = c_r
             s_out[r_idx] = s_r
             dD_out[r_idx] = dD_r
+            status_out[r_idx] = np.uint8(2)
 
-    bad = ~np.isfinite(phi) | (np.abs(np.imag(phi)) > 3.0) | (np.abs(np.real(phi)) > _PI)
+    bad = active_mask & (~np.isfinite(phi) | (np.abs(np.imag(phi)) > 3.0) | (np.abs(np.real(phi)) > _PI))
     if np.any(bad):
         phi = np.where(bad, 0.0 + 0.0j, phi)
         if return_trig:
             c_out = np.where(bad, 1.0 + 0.0j, c_out)
             s_out = np.where(bad, 0.0 + 0.0j, s_out)
             dD_out = np.where(bad, H3 + H2, dD_out)
+    if return_trig and return_status:
+        return phi, c_out, s_out, dD_out, status_out
     if return_trig:
         return phi, c_out, s_out, dD_out
+    if return_status:
+        return phi, status_out
     return phi
 
 
@@ -767,11 +1750,35 @@ class BatchChouPathakSolver:
         self._qxx_half = np.ascontiguousarray(0.5 * q_xx)
         self._qyy_half = np.ascontiguousarray(0.5 * q_yy)
         self._cc_0 = np.ascontiguousarray(0.5 * q_xy)
+        # 1D 连续缓存视图（供 Numba 寄存器融合核零拷贝直读）
+        self._k1_1d = np.ascontiguousarray(self.kappa1[:, 0], dtype=np.float64)
+        self._k2_1d = np.ascontiguousarray(self.kappa2[:, 0], dtype=np.float64)
+        self._C_c = np.ascontiguousarray(self.C, dtype=np.float64)
+        self._Lb_1d = np.ascontiguousarray(self._Lb[:, 0], dtype=np.complex128)
+        self._zi0_1d = np.ascontiguousarray(self._zi0[:, 0], dtype=np.float64)
+        self._zi1_1d = np.ascontiguousarray(self._zi1[:, 0], dtype=np.float64)
+        self._zi2_1d = np.ascontiguousarray(self._zi2[:, 0], dtype=np.float64)
+        self._H0x_1d = np.ascontiguousarray(self.H0_x[:, 0], dtype=np.complex128)
+        self._H0y_1d = np.ascontiguousarray(self.H0_y[:, 0], dtype=np.complex128)
+        self._Ht0_1d = np.ascontiguousarray(self._Ht0[:, 0], dtype=np.complex128)
+        self._Ht1_1d = np.ascontiguousarray(self._Ht1[:, 0], dtype=np.complex128)
+        self._Ht2_1d = np.ascontiguousarray(self._Ht2[:, 0], dtype=np.complex128)
+        self._Mmat_c = np.ascontiguousarray(self.Mmat, dtype=np.float64)
+        amp_m = np.hypot(np.abs(self._H0x_1d), np.abs(self._H0y_1d))
+        amp_max = float(np.max(amp_m)) if amp_m.size else 0.0
+        if amp_max > 0.0:
+            self._logA_rel = np.ascontiguousarray(np.log(np.maximum(amp_m, 1e-300) / amp_max), dtype=np.float64)
+        else:
+            self._logA_rel = np.zeros(self.M, dtype=np.float64)
         self.last_n_interior = 0
         self.last_k_int = 0
         self.last_n_stokes = 0
         self.last_int_lowrank = False
         self.last_int_rank = 0
+        self.last_edge_pruned_ratio = 0.0
+        self.last_edge_pre_pruned_ratio = 0.0
+        self.last_edge_cardano_ratio = 0.0
+        self.last_edge_cont_ratio = 0.0
         self._int_poly_cache: dict = {}
         self._tls = threading.local()
         self.higher_order = False
@@ -920,9 +1927,34 @@ class BatchChouPathakSolver:
     def _fbar_flat(self, x: np.ndarray, y: np.ndarray, Sl_p: np.ndarray,
                    m_idx: np.ndarray,
                    scale_factor: np.ndarray | None = None,
-                   pol_mode: str | None = None) -> np.ndarray:
-        """仅在 P 个活动对 (m_idx) 上计算远场局部被积函数幅度 F_bar(x, y)（分量级零 3D 临时数组优化）。"""
+                   pol_mode: str | None = None,
+                   use_numba: bool = True) -> np.ndarray:
+        """仅在 P 个活动对 (m_idx) 上计算远场局部被积函数幅度 F_bar(x, y)（圆对称束自动走 Numba 零分配并行核）。"""
         pm = getattr(self._tls, "pol_mode_override", "actual") if pol_mode is None else pol_mode
+        n_pts = int(x.size)
+        if use_numba and _HAS_NUMBA and (not self.has_astigmatic) and (pm == "actual") and n_pts >= 256:
+            x_c = np.ascontiguousarray(x, dtype=np.complex128)
+            y_c = np.ascontiguousarray(y, dtype=np.complex128)
+            Sl_c = np.ascontiguousarray(Sl_p, dtype=np.float64)
+            m_c = np.ascontiguousarray(m_idx, dtype=np.int64)
+            has_sc = scale_factor is not None
+            sc_c = np.ascontiguousarray(scale_factor, dtype=np.complex128) if has_sc else np.empty(1, dtype=np.complex128)
+            out = np.empty((n_pts, 3), dtype=np.complex128)
+            _run_nb_par_or_ser(
+                _nb_fbar_flat_circ_parallel,
+                _nb_fbar_flat_circ_serial,
+                n_pts,
+                (
+                    x_c, y_c, Sl_c, m_c, sc_c, bool(has_sc), complex(self._fbar_scale),
+                    self._k1_1d, self._k2_1d, self._C_c, self._Lb_1d,
+                    self._zi0_1d, self._zi1_1d, self._zi2_1d,
+                    self._H0x_1d, self._H0y_1d, self._Ht0_1d, self._Ht1_1d, self._Ht2_1d,
+                    bool(self.inc_long), bool(self.has_dual_pol), out,
+                ),
+                min_par=1024,
+            )
+            return out
+
         k1 = self.kappa1[m_idx, 0]
         k2 = self.kappa2[m_idx, 0]
         C_p = self.C[m_idx]
@@ -1409,11 +2441,126 @@ class BatchChouPathakSolver:
                 return W_sp, V_ang, sig_rel, idx_pure, idx_esc
         return None
 
+    def solve_edge_saddles_only(
+        self,
+        S_global: np.ndarray,
+        beam_idx: np.ndarray | None = None,
+        phi_init: np.ndarray | None = None,
+        newton_iters: int = 12,
+        tol: float = 1e-12,
+        higher_order: bool | None = None,
+        use_halley: bool = True,
+        use_numba: bool = True,
+    ) -> np.ndarray:
+        """仅在稀疏方向 S_global (K, 3) 上求解指定波束子集的边缘复鞍点 phi1se (M_sub, K)（供 2D 锚点延拓使用）。"""
+        S_global = np.atleast_2d(np.asarray(S_global, dtype=float))
+        b_idx = None if beam_idx is None else np.asarray(beam_idx, dtype=np.intp)
+        K_tot = int(S_global.shape[0])
+        if b_idx is not None and b_idx.size == 0:
+            return np.zeros((0, K_tot), dtype=np.complex128)
+
+        if b_idx is None:
+            Rl_s = self.Rl
+            hk1_s, hk2_s = self._half_k1, self._half_k2
+            qxx_s, qyy_s, cc = self._qxx_half, self._qyy_half, self._cc_0
+            c31, c32, c33 = self._c31, self._c32, self._c33
+            m_base = np.arange(self.M, dtype=np.intp)
+        else:
+            Rl_s = self.Rl[b_idx]
+            hk1_s, hk2_s = self._half_k1[b_idx], self._half_k2[b_idx]
+            qxx_s, qyy_s, cc = self._qxx_half[b_idx], self._qyy_half[b_idx], self._cc_0[b_idx]
+            c31, c32, c33 = self._c31[b_idx], self._c32[b_idx], self._c33[b_idx]
+            m_base = b_idx
+
+        Sl = np.matmul(S_global[None, :, :], np.swapaxes(Rl_s, -1, -2))
+        dz_s = Sl[..., 2] - c33
+        a0 = dz_s * hk1_s + qxx_s
+        a1 = dz_s * hk2_s + qyy_s
+        b0 = Sl[..., 0] - c31
+        b1 = Sl[..., 1] - c32
+
+        use_ho = (self.higher_order if higher_order is None else bool(higher_order)) and (self._ho_cache is not None)
+        if use_ho:
+            a0, a1, cc, *_ = renormalize_quadratic_quartic(
+                a0, a1, cc, dz_s, self.k, self._ho_cache, b_idx=b_idx
+            )
+
+        den = a0 * a1 - cc * cc
+        xs = (a1 * b0 - b1 * cc) / (2.0 * den)
+        ys = (a0 * b1 - b0 * cc) / (2.0 * den)
+
+        M_tot = int(a0.shape[0])
+        m_glob = np.repeat(m_base, K_tot)
+        cc_p = np.repeat(cc[:, 0], K_tot) if cc.shape[1] == 1 else cc.ravel()
+        pi_p = None if phi_init is None else np.asarray(phi_init, dtype=np.complex128).ravel()
+        phi_flat = _solve_edge_saddle_active(
+            a0.ravel(), a1.ravel(), cc_p, xs.ravel(), ys.ravel(),
+            self.A1[m_glob, 0], self.A2[m_glob, 0], self.B1[m_glob, 0], self.B2[m_glob, 0],
+            self.xo[m_glob, 0], self.yo[m_glob, 0],
+            newton_iters=newton_iters, tol=tol, return_trig=False,
+            phi_init=pi_p, use_halley=use_halley, use_numba=use_numba,
+        )
+        return phi_flat.reshape(M_tot, K_tot)
+
+    def probe_edge_quad_seed_ratio(
+        self,
+        S_probe: np.ndarray,
+        beam_idx: np.ndarray | None = None,
+        thresh: float = 0.22,
+        higher_order: bool | None = None,
+    ) -> float:
+        """在极少量角点（如 4 角点）上评估二阶 Citardauq 初值超阈比例，决定是否启用 2D 锚点延拓（< 0.5 ms）。"""
+        S_probe = np.atleast_2d(np.asarray(S_probe, dtype=float))
+        b_idx = None if beam_idx is None else np.asarray(beam_idx, dtype=np.intp)
+        if b_idx is not None and b_idx.size == 0:
+            return 0.0
+        if b_idx is None:
+            Rl_s = self.Rl
+            hk1_s, hk2_s = self._half_k1, self._half_k2
+            qxx_s, qyy_s, cc = self._qxx_half, self._qyy_half, self._cc_0
+            c31, c32, c33 = self._c31, self._c32, self._c33
+            xo_s, yo_s = self.xo, self.yo
+            A1_s, A2_s, B1_s, B2_s = self.A1, self.A2, self.B1, self.B2
+        else:
+            Rl_s = self.Rl[b_idx]
+            hk1_s, hk2_s = self._half_k1[b_idx], self._half_k2[b_idx]
+            qxx_s, qyy_s, cc = self._qxx_half[b_idx], self._qyy_half[b_idx], self._cc_0[b_idx]
+            c31, c32, c33 = self._c31[b_idx], self._c32[b_idx], self._c33[b_idx]
+            xo_s, yo_s = self.xo[b_idx], self.yo[b_idx]
+            A1_s, A2_s, B1_s, B2_s = self.A1[b_idx], self.A2[b_idx], self.B1[b_idx], self.B2[b_idx]
+
+        Sl = np.matmul(S_probe[None, :, :], np.swapaxes(Rl_s, -1, -2))
+        dz_s = Sl[..., 2] - c33
+        a0 = dz_s * hk1_s + qxx_s
+        a1 = dz_s * hk2_s + qyy_s
+        b0 = Sl[..., 0] - c31
+        b1 = Sl[..., 1] - c32
+        use_ho = (self.higher_order if higher_order is None else bool(higher_order)) and (self._ho_cache is not None)
+        if use_ho:
+            a0, a1, cc, *_ = renormalize_quadratic_quartic(
+                a0, a1, cc, dz_s, self.k, self._ho_cache, b_idx=b_idx
+            )
+        den = a0 * a1 - cc * cc
+        xs = (a1 * b0 - b1 * cc) / (2.0 * den)
+        ys = (a0 * b1 - b0 * cc) / (2.0 * den)
+        X, Y = xo_s - xs, yo_s - ys
+        H1 = 4.0 * (a0 * A1_s * A2_s + a1 * B1_s * B2_s + cc * (A2_s * B1_s + B2_s * A1_s))
+        H2 = 2.0 * (a0 * (A1_s ** 2 - A2_s ** 2) + a1 * (B1_s ** 2 - B2_s ** 2) + 2.0 * cc * (A1_s * B1_s - A2_s * B2_s))
+        H3 = 2.0 * (a0 * A1_s * X + a1 * B1_s * Y + cc * (A1_s * Y + B1_s * X))
+        H4 = -2.0 * (a0 * A2_s * X + a1 * B2_s * Y + cc * (A2_s * Y + B2_s * X))
+        phi_q, _, _, _ = _quadratic_edge_seed(H1, H2, H3, H4)
+        large = (~np.isfinite(phi_q)) | (np.abs(phi_q) >= float(thresh))
+        return float(np.mean(large))
+
     def evaluate_all_beams(self, S_global: np.ndarray, newton_iters: int = 12,
                            skip_interior_edge: bool = True,
                            edge_sigma: float = 4.0,
                            beam_idx: np.ndarray | None = None,
-                           higher_order: bool | None = None) -> np.ndarray:
+                           higher_order: bool | None = None,
+                           phi_init: np.ndarray | None = None,
+                           edge_prune_db: float | None = -125.0,
+                           use_numba: bool = True,
+                           use_halley: bool = True) -> np.ndarray:
         """在 K 个全局方向 S_global (K, 3) 上计算全部（或 beam_idx 指定子集）波束的全局散射矢量包络 (M_sub, K, 3)。"""
         S_global = np.atleast_2d(np.asarray(S_global, dtype=float))
         b_idx = None if beam_idx is None else np.asarray(beam_idx, dtype=np.intp)
@@ -1421,29 +2568,52 @@ class BatchChouPathakSolver:
             self.last_n_edge = 0
             self.last_edge_pair_ratio = 0.0
             self.last_n_stokes = 0
+            self.last_edge_pruned_ratio = 0.0
+            self.last_edge_pre_pruned_ratio = 0.0
+            self.last_edge_cardano_ratio = 0.0
+            self.last_edge_cont_ratio = 0.0
             return np.zeros((0, S_global.shape[0], 3), dtype=np.complex128)
 
         M_est = self.M if b_idx is None else int(b_idx.size)
         K_in = int(S_global.shape[0])
-        if M_est * K_in > 80_000 and K_in > 32:
-            k_chunk = max(16, int(65_536 // max(M_est, 1)))
+        phi_init_arr = None if phi_init is None else np.asarray(phi_init, dtype=np.complex128)
+        chunk_cap = 131_072 if (use_numba and _HAS_NUMBA) else 65_536
+        if M_est * K_in > max(80_000, chunk_cap) and K_in > 32:
+            k_chunk = max(16, int(chunk_cap // max(M_est, 1)))
             out_all = np.empty((M_est, K_in, 3), dtype=np.complex128)
             max_n_edge = 0
             sum_ratio = 0.0
             sum_stokes = 0
+            sum_pruned = 0.0
+            sum_pre_pruned = 0.0
+            sum_cardano = 0.0
+            sum_cont = 0.0
             for k0 in range(0, K_in, k_chunk):
                 k1 = min(k0 + k_chunk, K_in)
+                pi_c = None if phi_init_arr is None else phi_init_arr[:, k0:k1]
                 out_all[:, k0:k1, :] = self.evaluate_all_beams(
                     S_global[k0:k1], newton_iters=newton_iters,
                     skip_interior_edge=skip_interior_edge,
                     edge_sigma=edge_sigma, beam_idx=b_idx, higher_order=higher_order,
+                    phi_init=pi_c, edge_prune_db=edge_prune_db,
+                    use_numba=use_numba, use_halley=use_halley,
                 )
+                dk = k1 - k0
                 max_n_edge = max(max_n_edge, int(self.last_n_edge))
-                sum_ratio += float(self.last_edge_pair_ratio) * (k1 - k0)
+                sum_ratio += float(self.last_edge_pair_ratio) * dk
                 sum_stokes += int(self.last_n_stokes)
+                sum_pruned += float(self.last_edge_pruned_ratio) * dk
+                sum_pre_pruned += float(self.last_edge_pre_pruned_ratio) * dk
+                sum_cardano += float(self.last_edge_cardano_ratio) * dk
+                sum_cont += float(self.last_edge_cont_ratio) * dk
+            inv_k = 1.0 / max(K_in, 1)
             self.last_n_edge = max_n_edge
-            self.last_edge_pair_ratio = sum_ratio / max(K_in, 1)
+            self.last_edge_pair_ratio = sum_ratio * inv_k
             self.last_n_stokes = sum_stokes
+            self.last_edge_pruned_ratio = sum_pruned * inv_k
+            self.last_edge_pre_pruned_ratio = sum_pre_pruned * inv_k
+            self.last_edge_cardano_ratio = sum_cardano * inv_k
+            self.last_edge_cont_ratio = sum_cont * inv_k
             return out_all
 
         if b_idx is None:
@@ -1484,13 +2654,33 @@ class BatchChouPathakSolver:
         fs = (a1 * b0 * b0 + a0 * b1 * b1 - 2.0 * b1 * b0 * cc) / (4.0 * den)
 
         M_tot, K_tot = a0.shape
+        pm_act = getattr(self._tls, "pol_mode_override", "actual")
+        nb_fast = bool(use_numba and _HAS_NUMBA)
+
         # 1. 反射场包络：跳过指数衰减 < exp(-45) 或阴影区指数发散 >= exp(+50) 的对（后者由 Faddeeva wofz 直接按 f_se 缩放计算）
         re_fs = -self.k * np.imag(fs)
         live_r = np.isfinite(re_fs) & (re_fs > -45.0) & (re_fs < 50.0)
         n_live_r = int(np.sum(live_r))
         Pr = np.zeros((M_tot, K_tot, 3), dtype=np.complex128)
         if n_live_r > 0:
-            if n_live_r < int(0.75 * M_tot * K_tot):
+            use_flat_nb = nb_fast and (not self.has_astigmatic) and (pm_act == "actual") and (n_live_r >= 256)
+            if n_live_r == M_tot * K_tot and use_flat_nb:
+                m_all_glob = np.repeat(
+                    np.arange(M_tot, dtype=np.intp) if b_idx is None else b_idx, K_tot,
+                )
+                a1_f, den_f, fs_f = a1.ravel(), den.ravel(), fs.ravel()
+                w1 = gs.spim(-1j * self.k * a1_f)
+                w2 = gs.spim(-1j * self.k * den_f / a1_f)
+                with np.errstate(all="ignore"):
+                    rf = (-_PI / (w1 * w2)) * np.exp(1j * self.k * fs_f)
+                    if use_ho:
+                        rf = rf * scale_q.ravel()
+                    pr_r = self._fbar_flat(
+                        xs.ravel(), ys.ravel(), Sl.reshape(-1, 3), m_all_glob,
+                        scale_factor=rf, use_numba=True,
+                    )
+                Pr = np.where(np.isfinite(pr_r), pr_r, 0.0).reshape(M_tot, K_tot, 3)
+            elif use_flat_nb or (n_live_r < int(0.75 * M_tot * K_tot)):
                 mr, kr = np.where(live_r)
                 mr_glob = mr if b_idx is None else b_idx[mr]
                 a1_r, den_r, fs_r = a1[mr, kr], den[mr, kr], fs[mr, kr]
@@ -1500,7 +2690,10 @@ class BatchChouPathakSolver:
                     rf = (-_PI / (w1 * w2)) * np.exp(1j * self.k * fs_r)
                     if use_ho:
                         rf = rf * scale_q[mr, kr]
-                    pr_r = self._fbar_flat(xs[mr, kr], ys[mr, kr], Sl[mr, kr], mr_glob, scale_factor=rf)
+                    pr_r = self._fbar_flat(
+                        xs[mr, kr], ys[mr, kr], Sl[mr, kr], mr_glob,
+                        scale_factor=rf, use_numba=use_numba,
+                    )
                 Pr[mr, kr] = np.where(np.isfinite(pr_r), pr_r, 0.0)
             else:
                 w1 = gs.spim(-1j * self.k * a1)
@@ -1560,6 +2753,10 @@ class BatchChouPathakSolver:
 
         self.last_edge_pair_ratio = float(n_pairs) / max(M_tot * K_tot, 1)
         self.last_n_stokes = 0
+        self.last_edge_pruned_ratio = 0.0
+        self.last_edge_pre_pruned_ratio = 0.0
+        self.last_edge_cardano_ratio = 0.0
+        self.last_edge_cont_ratio = 0.0
 
         if n_pairs > 0:
             if all_pairs:
@@ -1579,6 +2776,7 @@ class BatchChouPathakSolver:
                 Pr_p = Pr.reshape(-1, 3)
                 u_s = u_s_all.ravel()
                 v_s = v_s_all.ravel()
+                phi_init_p = None if phi_init_arr is None else phi_init_arr.ravel()
                 if use_ho:
                     scale_q_p = scale_q.ravel()
                     Pr_ho_p = Pr_ho.reshape(-1, 3)
@@ -1601,6 +2799,7 @@ class BatchChouPathakSolver:
                 Pr_p = Pr[m_idx, k_idx]
                 u_s = u_s_all[m_idx, k_idx]
                 v_s = v_s_all[m_idx, k_idx]
+                phi_init_p = None if phi_init_arr is None else phi_init_arr[m_idx, k_idx]
                 if use_ho:
                     scale_q_p = scale_q[m_idx, k_idx]
                     Pr_ho_p = Pr_ho[m_idx, k_idx]
@@ -1617,154 +2816,350 @@ class BatchChouPathakSolver:
             B1_p = self.B1[m_glob, 0]
             B2_p = self.B2[m_glob, 0]
             jac_p = self.jac[m_glob, 0]
-            Mmat_p = self.Mmat[m_glob]
 
-            _, c_e, s_e, gpp_phi_e = _solve_edge_saddle_active(
+            # 改进 3 准备：sa_taylor 仅依赖驻相点 (u_s, v_s) 与边缘几何，与 phi_1se 无关，前置求值一次复用全程
+            do_prune = (
+                (not use_ho)
+                and (pm_act == "actual")
+                and (edge_prune_db is not None)
+                and math.isfinite(float(edge_prune_db))
+            )
+            prune_neper = float(edge_prune_db) * (math.log(10.0) / 20.0) if do_prune else -1e30
+            # 前置代数估界额外留 1.0 Np (~8.7 dB) 安全裕度（实测 f_est 最大误差仅 0.02 dB）
+            prune_est_neper = (prune_neper - 1.0) if do_prune else -1e30
+            logA_p = self._logA_rel[m_glob] if do_prune else None
+
+            if nb_fast and n_pairs >= 256:
+                u_sc = np.ascontiguousarray(u_s, dtype=np.complex128)
+                v_sc = np.ascontiguousarray(v_s, dtype=np.complex128)
+                a0_c = np.ascontiguousarray(a0_p, dtype=np.complex128)
+                a1_c = np.ascontiguousarray(a1_p, dtype=np.complex128)
+                cc_c = np.ascontiguousarray(cc_p, dtype=np.complex128)
+                den_c = np.ascontiguousarray(den_p, dtype=np.complex128)
+                jac_f = np.ascontiguousarray(jac_p, dtype=np.float64)
+                m_i64 = np.ascontiguousarray(m_glob, dtype=np.int64)
+                rho_1s = np.empty(n_pairs, dtype=np.complex128)
+                sa_taylor = np.empty(n_pairs, dtype=np.complex128)
+                sa_taylor_re = np.empty(n_pairs, dtype=np.float64)
+                _run_nb_par_or_ser(
+                    _nb_edge_sa_taylor_parallel,
+                    _nb_edge_sa_taylor_serial,
+                    n_pairs,
+                    (u_sc, v_sc, a0_c, a1_c, cc_c, den_c, jac_f, self._Mmat_c, m_i64, float(self.k), rho_1s, sa_taylor, sa_taylor_re),
+                    min_par=1024,
+                )
+            else:
+                Mmat_p = self.Mmat[m_glob]
+                rho_1s = gs.srep(u_s * u_s + v_s * v_s)
+                rho_nz = np.abs(rho_1s) > 1e-14
+                rho_safe = np.where(rho_nz, rho_1s, 1.0 + 0.0j)
+                cos_psi = np.where(rho_nz, u_s / rho_safe, 1.0 + 0.0j)
+                sin_psi = np.where(rho_nz, v_s / rho_safe, 0.0 + 0.0j)
+                X_phi_s = Mmat_p[:, 0, 0] * (-sin_psi) + Mmat_p[:, 0, 1] * cos_psi
+                Y_phi_s = Mmat_p[:, 1, 0] * (-sin_psi) + Mmat_p[:, 1, 1] * cos_psi
+                gpp_phi_s_norm = -2.0 * (
+                    a0_p * X_phi_s ** 2 + 2.0 * cc_p * X_phi_s * Y_phi_s + a1_p * Y_phi_s ** 2
+                )
+                gpp_rho_1s = (4.0 * (jac_p ** 2) * den_p) / gpp_phi_s_norm
+                sa_taylor = gs.srep(-0.5j * self.k * gpp_rho_1s) * (1.0 - rho_1s)
+                sa_taylor_re = np.where(np.isfinite(sa_taylor.real), sa_taylor.real, 0.0)
+
+            # 改进 1+2+3+4 融合边缘鞍点求解（亮区前置剪枝需确保 re_fs < 50 防 Pr 溢出）
+            sa_re_prune = None
+            if do_prune:
+                sa_re_prune = np.where((sa_taylor_re > 0.0) & (re_fs_p >= 50.0), 0.0, sa_taylor_re)
+
+            _, c_e, s_e, gpp_phi_e, status_e = _solve_edge_saddle_active(
                 a0_p, a1_p, cc_p, xs_p, ys_p,
                 A1_p, A2_p, B1_p, B2_p, xo_p, yo_p,
                 newton_iters=newton_iters, return_trig=True,
+                phi_init=phi_init_p, use_halley=use_halley, use_numba=use_numba,
+                prune_fs=fs_p if do_prune else None,
+                prune_logA=logA_p,
+                prune_sa_re=sa_re_prune,
+                prune_k=self.k,
+                prune_est_neper=prune_est_neper,
+                return_status=True,
             )
+            n_pre_pruned = int(np.sum(status_e >= 3))
+            self.last_edge_pre_pruned_ratio = float(n_pre_pruned) / max(n_pairs, 1)
+            self.last_edge_cardano_ratio = float(np.sum(status_e == 2)) / max(n_pairs, 1)
+            self.last_edge_cont_ratio = float(np.sum(status_e == 1)) / max(n_pairs, 1)
 
-            Xr = A1_p * c_e + A2_p * s_e
-            Yr = B1_p * c_e + B2_p * s_e
-            x_e = xo_p + Xr
-            y_e = yo_p + Yr
-            dx_e = x_e - xs_p
-            dy_e = y_e - ys_p
-            fx_e = -2.0 * (a0_p * dx_e + cc_p * dy_e)
-            fy_e = -2.0 * (a1_p * dy_e + cc_p * dx_e)
-            gpd = fx_e * Xr + fy_e * Yr
-            f_se = fs_p - a0_p * dx_e * dx_e - a1_p * dy_e * dy_e - 2.0 * cc_p * dx_e * dy_e
-            re_fse = -self.k * np.imag(f_se)
+            if nb_fast and (not use_ho) and n_pairs >= 256:
+                # 零分配 Numba 后置组装快路径（与下方纯 NumPy 路径逐项数学等价）
+                xs_c = np.ascontiguousarray(xs_p, dtype=np.complex128)
+                ys_c = np.ascontiguousarray(ys_p, dtype=np.complex128)
+                fs_c = np.ascontiguousarray(fs_p, dtype=np.complex128)
+                refs_f = np.ascontiguousarray(re_fs_p, dtype=np.float64)
+                xo_f = np.ascontiguousarray(xo_p, dtype=np.float64)
+                yo_f = np.ascontiguousarray(yo_p, dtype=np.float64)
+                A1_f = np.ascontiguousarray(A1_p, dtype=np.float64)
+                A2_f = np.ascontiguousarray(A2_p, dtype=np.float64)
+                B1_f = np.ascontiguousarray(B1_p, dtype=np.float64)
+                B2_f = np.ascontiguousarray(B2_p, dtype=np.float64)
+                lA_f = np.ascontiguousarray(logA_p, dtype=np.float64) if do_prune else np.zeros(n_pairs, dtype=np.float64)
 
-            # Cauchy 最速下降 Stokes 可达性护栏：被动高斯束在实边缘上恒有 Re(jkf) <= 0，
-            # 若高长宽比椭圆/像散束在大偏角处选到 re_fse > 0.5 的非物理反鞍点，自动屏蔽并改由实边缘局部积分精确求值
-            stokes_bad = (~np.isfinite(re_fse)) | (re_fse > 0.5)
-            has_stokes = bool(np.any(stokes_bad))
-            self.last_n_stokes = int(np.sum(stokes_bad)) if has_stokes else 0
+                x_e = np.empty(n_pairs, dtype=np.complex128)
+                y_e = np.empty(n_pairs, dtype=np.complex128)
+                f_se = np.empty(n_pairs, dtype=np.complex128)
+                diff_fac = np.empty(n_pairs, dtype=np.complex128)
+                Sa = np.empty(n_pairs, dtype=np.complex128)
+                z_w = np.empty(n_pairs, dtype=np.complex128)
+                exp_diff = np.empty(n_pairs, dtype=np.complex128)
+                re_fse = np.empty(n_pairs, dtype=np.float64)
+                stokes_u8 = np.empty(n_pairs, dtype=np.uint8)
+                lived_u8 = np.empty(n_pairs, dtype=np.uint8)
+                nbase_u8 = np.empty(n_pairs, dtype=np.uint8)
+                ring_u8 = np.empty(n_pairs, dtype=np.uint8)
+                uset_u8 = np.empty(n_pairs, dtype=np.uint8)
 
-            with np.errstate(all="ignore"):
-                coef_d = jac_p / (1j * self.k * gpd)
-                if has_stokes:
-                    coef_d = np.where(np.isfinite(coef_d) & (~stokes_bad), coef_d, 0.0)
-                    f_se_safe = np.where(stokes_bad, 0.0, f_se)
+                _run_nb_par_or_ser(
+                    _nb_edge_post_saddle_parallel,
+                    _nb_edge_post_saddle_serial,
+                    n_pairs,
+                    (
+                        a0_c, a1_c, cc_c, xs_c, ys_c, fs_c, refs_f,
+                        xo_f, yo_f, A1_f, A2_f, B1_f, B2_f, jac_f,
+                        c_e, s_e, gpp_phi_e, rho_1s, sa_taylor, lA_f, status_e,
+                        float(self.k), float(self.taylor_sa_thresh), bool(do_prune), float(prune_neper),
+                        x_e, y_e, f_se, diff_fac, Sa, z_w, exp_diff, re_fse,
+                        stokes_u8, lived_u8, nbase_u8, ring_u8, uset_u8,
+                    ),
+                    min_par=1024,
+                )
+                self.last_edge_pruned_ratio = float(np.sum(status_e >= 3)) / max(n_pairs, 1)
+                stokes_bad = stokes_u8 != 0
+                has_stokes = bool(np.any(stokes_bad))
+                self.last_n_stokes = int(np.sum(stokes_bad)) if has_stokes else 0
+
+                live_d = lived_u8 != 0
+                n_live_d = int(np.sum(live_d))
+                Pd = np.zeros((n_pairs, 3), dtype=np.complex128)
+                if n_live_d > 0:
+                    if n_live_d < int(0.95 * n_pairs):
+                        Pd[live_d] = self._fbar_flat(
+                            x_e[live_d], y_e[live_d], Sl_p[live_d], m_glob[live_d],
+                            scale_factor=diff_fac[live_d], use_numba=True,
+                        )
+                    else:
+                        Pd = self._fbar_flat(
+                            x_e, y_e, Sl_p, m_glob, scale_factor=diff_fac, use_numba=True,
+                        )
+
+                need_wo = (status_e < 3) & (~stokes_bad)
+                if np.all(need_wo):
+                    W_sa = _eval_wofz_fast(z_w)
                 else:
-                    coef_d = np.where(np.isfinite(coef_d), coef_d, 0.0)
-                    f_se_safe = f_se
-                tail_raw = 1j * _SQRT2PI * np.exp(1j * self.k * f_se_safe) / gs.spim(1j * self.k * gpp_phi_e)
-                tail_d = np.where(np.isfinite(tail_raw), tail_raw, 0.0)
-                if has_stokes:
-                    tail_d = np.where(stokes_bad, 0.0, tail_d)
-            diff_fac = coef_d * tail_d
-            if use_ho:
-                diff_fac = diff_fac * scale_q_p
+                    W_sa = np.zeros(n_pairs, dtype=np.complex128)
+                    if np.any(need_wo):
+                        W_sa[need_wo] = _eval_wofz_fast(z_w[need_wo])
 
-            # 仅对非指数衰减的边缘对计算 Fe
-            live_d = np.isfinite(diff_fac) & (diff_fac != 0.0) & (re_fse > -45.0)
-            if has_stokes:
-                live_d = live_d & (~stokes_bad)
-            Pd = np.zeros((n_pairs, 3), dtype=np.complex128)
-            n_live_d = int(np.sum(live_d))
-            if n_live_d > 0:
-                if n_live_d < int(0.85 * n_pairs):
-                    Pd[live_d] = self._fbar_flat(
-                        x_e[live_d], y_e[live_d], Sl_p[live_d], m_glob[live_d], scale_factor=diff_fac[live_d]
-                    )
-                else:
-                    Pd = self._fbar_flat(x_e, y_e, Sl_p, m_glob, scale_factor=diff_fac)
-
-            rho_1s = gs.srep(u_s * u_s + v_s * v_s)
-            rho_nz = np.abs(rho_1s) > 1e-14
-            rho_safe = np.where(rho_nz, rho_1s, 1.0 + 0.0j)
-            cos_psi = np.where(rho_nz, u_s / rho_safe, 1.0 + 0.0j)
-            sin_psi = np.where(rho_nz, v_s / rho_safe, 0.0 + 0.0j)
-
-            X_phi_s = Mmat_p[:, 0, 0] * (-sin_psi) + Mmat_p[:, 0, 1] * cos_psi
-            Y_phi_s = Mmat_p[:, 1, 0] * (-sin_psi) + Mmat_p[:, 1, 1] * cos_psi
-            gpp_phi_s_norm = -2.0 * (a0_p * X_phi_s ** 2
-                                     + 2.0 * cc_p * X_phi_s * Y_phi_s
-                                     + a1_p * Y_phi_s ** 2)
-            gpp_rho_1s = (4.0 * (jac_p ** 2) * den_p) / gpp_phi_s_norm
-
-            sa_taylor = gs.srep(-0.5j * self.k * gpp_rho_1s) * (1.0 - rho_1s)
-            sa_exact = np.sqrt(1j * self.k * (fs_p - f_se_safe))
-            sa_exact = np.where(np.real(sa_exact) * np.real(sa_taylor) < 0.0,
-                                -sa_exact, sa_exact)
-            use_taylor = (np.abs(sa_exact) < self.taylor_sa_thresh) & rho_nz
-            Sa = np.where(use_taylor, sa_taylor, sa_exact)
-
-            # 无溢出/无抵消 Faddeeva wofz 过渡函数：全复平面 Im(z_w) >= 0 恒有 |wofz(z_w)| <= 1
-            pos_re = np.real(Sa) > 0.0
-            z_w = np.where(pos_re, 1j * Sa, -1j * Sa)
-            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-                W_sa = wofz(z_w)
-                W_sa = np.where(np.isfinite(W_sa), W_sa, 0.0)
-                exp_diff = np.where(use_taylor, -Sa * Sa, 1j * self.k * (f_se_safe - fs_p))
-                pr_se = Pr_p * np.exp(np.clip(np.real(exp_diff), -700.0, 50.0) + 1j * np.imag(exp_diff))[:, None]
-
-                need_base = ((re_fs_p >= 50.0) | (re_fs_p <= -45.0)) & np.isfinite(re_fse) & (re_fse > -45.0)
-                if has_stokes:
-                    need_base = need_base & (~stokes_bad)
+                need_base = nbase_u8 != 0
                 if np.any(need_base):
+                    pr_se_nb_all = np.zeros((n_pairs, 3), dtype=np.complex128)
                     nb_a1 = a1_p[need_base]
                     nb_den = den_p[need_base]
-                    nb_Fs = self._fbar_flat(xs_p[need_base], ys_p[need_base], Sl_p[need_base], m_glob[need_base])
+                    nb_Fs = self._fbar_flat(
+                        xs_p[need_base], ys_p[need_base], Sl_p[need_base], m_glob[need_base], use_numba=True,
+                    )
                     nb_w1 = gs.spim(-1j * self.k * nb_a1)
                     nb_w2 = gs.spim(-1j * self.k * nb_den / nb_a1)
-                    nb_exp_se = np.where(
-                        use_taylor[need_base],
-                        np.exp(1j * self.k * fs_p[need_base] - Sa[need_base] ** 2),
-                        np.exp(1j * self.k * f_se_safe[need_base]),
+                    use_t_nb = uset_u8[need_base] != 0
+                    with np.errstate(all="ignore"):
+                        nb_exp_se = np.where(
+                            use_t_nb,
+                            np.exp(1j * self.k * fs_p[need_base] - Sa[need_base] ** 2),
+                            np.exp(1j * self.k * f_se[need_base]),
+                        )
+                        nb_fac = (-_PI / (nb_w1 * nb_w2)) * nb_exp_se
+                        pr_se_nb = nb_fac[:, None] * nb_Fs
+                    pr_se_nb_all[need_base] = np.where(np.isfinite(pr_se_nb), pr_se_nb, 0.0)
+                else:
+                    pr_se_nb_all = np.empty((1, 3), dtype=np.complex128)
+
+                Pr_pc = np.ascontiguousarray(Pr_p, dtype=np.complex128)
+                Pd_pc = np.ascontiguousarray(Pd, dtype=np.complex128)
+                Ps_act = np.empty((n_pairs, 3), dtype=np.complex128)
+                _run_nb_par_or_ser(
+                    _nb_edge_combine_parallel,
+                    _nb_edge_combine_serial,
+                    n_pairs,
+                    (
+                        Pr_pc, Pd_pc, Sa, W_sa, exp_diff, pr_se_nb_all,
+                        nbase_u8, status_e, stokes_u8, float(self.pole_cancel_eps), Ps_act,
+                    ),
+                    min_par=1024,
+                )
+                ring_caustic = ring_u8 != 0
+            else:
+                # 纯 NumPy 或高阶修正路径（完整支持前置与后置物理剪枝）
+                Xr = A1_p * c_e + A2_p * s_e
+                Yr = B1_p * c_e + B2_p * s_e
+                x_e = xo_p + Xr
+                y_e = yo_p + Yr
+                dx_e = x_e - xs_p
+                dy_e = y_e - ys_p
+                fx_e = -2.0 * (a0_p * dx_e + cc_p * dy_e)
+                fy_e = -2.0 * (a1_p * dy_e + cc_p * dx_e)
+                gpd = fx_e * Xr + fy_e * Yr
+                f_se = fs_p - a0_p * dx_e * dx_e - a1_p * dy_e * dy_e - 2.0 * cc_p * dx_e * dy_e
+                re_fse = -self.k * np.imag(f_se)
+
+                pruned_any = status_e >= 3
+                stokes_bad = (~pruned_any) & ((~np.isfinite(re_fse)) | (re_fse > 0.5))
+                has_stokes = bool(np.any(stokes_bad))
+                self.last_n_stokes = int(np.sum(stokes_bad)) if has_stokes else 0
+
+                if do_prune:
+                    post_p = (
+                        (~pruned_any)
+                        & (~stokes_bad)
+                        & (np.abs(sa_taylor_re) > 0.5)
+                        & ((logA_p + re_fse) < prune_neper)
+                        & ((sa_taylor_re < 0.0) | (re_fs_p < 50.0))
                     )
-                    nb_fac = (-_PI / (nb_w1 * nb_w2)) * nb_exp_se
-                    if use_ho:
-                        nb_fac = nb_fac * scale_q_p[need_base]
-                    pr_se_nb = nb_fac[:, None] * nb_Fs
-                    pr_se[need_base] = np.where(np.isfinite(pr_se_nb), pr_se_nb, 0.0)
+                    if np.any(post_p):
+                        status_e = status_e.copy()
+                        status_e[post_p] = np.where(sa_taylor_re[post_p] > 0.0, np.uint8(3), np.uint8(4))
+                        pruned_any = status_e >= 3
+                self.last_edge_pruned_ratio = float(np.sum(pruned_any)) / max(n_pairs, 1)
 
-                pr_se = np.where(np.isfinite(pr_se), pr_se, 0.0)
-                if has_stokes:
-                    pr_se = np.where(stokes_bad[:, None], 0.0, pr_se)
-                term_erfc = (0.5 * W_sa)[:, None] * pr_se
-                term_pole = (1.0 / (2.0 * _SQRTPI * Sa))[:, None] * pr_se
-                Pr_half = np.where(pos_re[:, None], Pr_p - term_erfc, term_erfc)
-                Pr_T = np.where(pos_re[:, None], Pr_p - term_erfc + term_pole, term_erfc + term_pole)
-                Pd = np.where(np.isfinite(Pd), Pd, 0.0)
+                skip_eval = pruned_any | stokes_bad
+                has_skip = bool(np.any(skip_eval))
 
-                Ps_literal = Pr_T + Pd
-                at_pole = (np.abs(Sa) < self.pole_cancel_eps) | (~np.isfinite(Ps_literal).all(axis=-1))
-                Ps_act = np.where(at_pole[:, None], Pr_half, Ps_literal)
-
-                # 高阶统一闭合修正叠加：(Pr_ho_half - Pr_half)，两者严格共用同一 A_q，无极点、无边缘溢出
+                with np.errstate(all="ignore"):
+                    coef_d = jac_p / (1j * self.k * gpd)
+                    if has_skip:
+                        coef_d = np.where(np.isfinite(coef_d) & (~skip_eval), coef_d, 0.0)
+                        f_se_safe = np.where(skip_eval, 0.0, f_se)
+                    else:
+                        coef_d = np.where(np.isfinite(coef_d), coef_d, 0.0)
+                        f_se_safe = f_se
+                    tail_raw = 1j * _SQRT2PI * np.exp(1j * self.k * f_se_safe) / gs.spim(1j * self.k * gpp_phi_e)
+                    tail_d = np.where(np.isfinite(tail_raw), tail_raw, 0.0)
+                    if has_skip:
+                        tail_d = np.where(skip_eval, 0.0, tail_d)
+                diff_fac = coef_d * tail_d
                 if use_ho:
-                    exp_ho_se = np.where(
-                        use_taylor,
-                        1j * self.k * fs_ho_p + exp_f3sq_p - Sa * Sa,
-                        1j * self.k * (fs_ho_p - fs_p + f_se_safe) + exp_f3sq_p,
-                    )
-                    safe_se = np.isfinite(exp_ho_se) & (np.real(exp_ho_se) <= 2.0) & (~bad_ho_p)
-                    if has_stokes:
-                        safe_se = safe_se & (~stokes_bad)
-                    pr_ho_se = np.where(
-                        safe_se[:, None],
-                        (amp_ho_p * np.exp(np.clip(np.real(exp_ho_se), -700.0, 2.0) + 1j * np.imag(exp_ho_se)))[:, None] * F_eff_p,
-                        pr_se,
-                    )
-                    Pr_ho_half = np.where(
-                        pos_re[:, None],
-                        Pr_ho_p - (0.5 * W_sa)[:, None] * pr_ho_se,
-                        (0.5 * W_sa)[:, None] * pr_ho_se,
-                    )
-                    dP_ho = np.where(np.isfinite(Pr_ho_half - Pr_half), Pr_ho_half - Pr_half, 0.0)
-                    if has_stokes:
-                        dP_ho = np.where(stokes_bad[:, None], 0.0, dP_ho)
-                    Ps_act = Ps_act + dP_ho
+                    diff_fac = diff_fac * scale_q_p
 
+                live_d = np.isfinite(diff_fac) & (diff_fac != 0.0) & (re_fse > -45.0)
+                if has_skip:
+                    live_d = live_d & (~skip_eval)
+                Pd = np.zeros((n_pairs, 3), dtype=np.complex128)
+                n_live_d = int(np.sum(live_d))
+                if n_live_d > 0:
+                    if n_live_d < int(0.85 * n_pairs):
+                        Pd[live_d] = self._fbar_flat(
+                            x_e[live_d], y_e[live_d], Sl_p[live_d], m_glob[live_d],
+                            scale_factor=diff_fac[live_d], use_numba=use_numba,
+                        )
+                    else:
+                        Pd = self._fbar_flat(
+                            x_e, y_e, Sl_p, m_glob, scale_factor=diff_fac, use_numba=use_numba,
+                        )
+
+                rho_nz = np.abs(rho_1s) > 1e-14
+                sa_exact = np.sqrt(1j * self.k * (fs_p - f_se_safe))
+                sa_exact = np.where(np.real(sa_exact) * np.real(sa_taylor) < 0.0,
+                                    -sa_exact, sa_exact)
+                use_taylor = (np.abs(sa_exact) < self.taylor_sa_thresh) & rho_nz
+                Sa = np.where(use_taylor, sa_taylor, sa_exact)
+
+                pos_re = np.real(Sa) > 0.0
+                z_w = np.where(pos_re, 1j * Sa, -1j * Sa)
+                with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                    if has_skip:
+                        W_sa = np.zeros(n_pairs, dtype=np.complex128)
+                        need_wo = ~skip_eval
+                        if np.any(need_wo):
+                            W_sa[need_wo] = _eval_wofz_fast(z_w[need_wo])
+                    else:
+                        W_sa = _eval_wofz_fast(z_w)
+                    W_sa = np.where(np.isfinite(W_sa), W_sa, 0.0)
+                    exp_diff = np.where(use_taylor, -Sa * Sa, 1j * self.k * (f_se_safe - fs_p))
+                    pr_se = Pr_p * np.exp(np.clip(np.real(exp_diff), -700.0, 50.0) + 1j * np.imag(exp_diff))[:, None]
+
+                    need_base = ((re_fs_p >= 50.0) | (re_fs_p <= -45.0)) & np.isfinite(re_fse) & (re_fse > -45.0)
+                    if has_skip:
+                        need_base = need_base & (~skip_eval)
+                    if np.any(need_base):
+                        nb_a1 = a1_p[need_base]
+                        nb_den = den_p[need_base]
+                        nb_Fs = self._fbar_flat(
+                            xs_p[need_base], ys_p[need_base], Sl_p[need_base], m_glob[need_base], use_numba=use_numba,
+                        )
+                        nb_w1 = gs.spim(-1j * self.k * nb_a1)
+                        nb_w2 = gs.spim(-1j * self.k * nb_den / nb_a1)
+                        nb_exp_se = np.where(
+                            use_taylor[need_base],
+                            np.exp(1j * self.k * fs_p[need_base] - Sa[need_base] ** 2),
+                            np.exp(1j * self.k * f_se_safe[need_base]),
+                        )
+                        nb_fac = (-_PI / (nb_w1 * nb_w2)) * nb_exp_se
+                        if use_ho:
+                            nb_fac = nb_fac * scale_q_p[need_base]
+                        pr_se_nb = nb_fac[:, None] * nb_Fs
+                        pr_se[need_base] = np.where(np.isfinite(pr_se_nb), pr_se_nb, 0.0)
+
+                    pr_se = np.where(np.isfinite(pr_se), pr_se, 0.0)
+                    if has_skip:
+                        pr_se = np.where(skip_eval[:, None], 0.0, pr_se)
+                    term_erfc = (0.5 * W_sa)[:, None] * pr_se
+                    term_pole = (1.0 / (2.0 * _SQRTPI * Sa))[:, None] * pr_se
+                    Pr_half = np.where(pos_re[:, None], Pr_p - term_erfc, term_erfc)
+                    Pr_T = np.where(pos_re[:, None], Pr_p - term_erfc + term_pole, term_erfc + term_pole)
+                    Pd = np.where(np.isfinite(Pd), Pd, 0.0)
+
+                    Ps_literal = Pr_T + Pd
+                    at_pole = (np.abs(Sa) < self.pole_cancel_eps) | (~np.isfinite(Ps_literal).all(axis=-1))
+                    Ps_act = np.where(at_pole[:, None], Pr_half, Ps_literal)
+
+                    if np.any(pruned_any):
+                        p_lit = status_e == 3
+                        p_shd = status_e == 4
+                        if np.any(p_lit):
+                            Ps_act[p_lit] = Pr_p[p_lit]
+                        if np.any(p_shd):
+                            Ps_act[p_shd] = 0.0
+
+                    # 高阶统一闭合修正叠加：(Pr_ho_half - Pr_half)，两者严格共用同一 A_q，无极点、无边缘溢出
+                    if use_ho:
+                        exp_ho_se = np.where(
+                            use_taylor,
+                            1j * self.k * fs_ho_p + exp_f3sq_p - Sa * Sa,
+                            1j * self.k * (fs_ho_p - fs_p + f_se_safe) + exp_f3sq_p,
+                        )
+                        safe_se = np.isfinite(exp_ho_se) & (np.real(exp_ho_se) <= 2.0) & (~bad_ho_p)
+                        if has_stokes:
+                            safe_se = safe_se & (~stokes_bad)
+                        pr_ho_se = np.where(
+                            safe_se[:, None],
+                            (amp_ho_p * np.exp(np.clip(np.real(exp_ho_se), -700.0, 2.0) + 1j * np.imag(exp_ho_se)))[:, None] * F_eff_p,
+                            pr_se,
+                        )
+                        Pr_ho_half = np.where(
+                            pos_re[:, None],
+                            Pr_ho_p - (0.5 * W_sa)[:, None] * pr_ho_se,
+                            (0.5 * W_sa)[:, None] * pr_ho_se,
+                        )
+                        dP_ho = np.where(np.isfinite(Pr_ho_half - Pr_half), Pr_ho_half - Pr_half, 0.0)
+                        if has_stokes:
+                            dP_ho = np.where(stokes_bad[:, None], 0.0, dP_ho)
+                        Ps_act = Ps_act + dP_ho
+
+                ring_caustic = (
+                    (np.abs(self.k * gpp_phi_e) < 2.0)
+                    & (np.abs(rho_1s) < 0.5)
+                    & np.isfinite(re_fse)
+                    & (re_fse > -45.0)
+                    & (~skip_eval)
+                )
+
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
                 # 轴向环形焦散保护：当驻定相位点靠近椭圆中心 (|rho_1s| < 0.5) 且沿边缘相位二阶导数
                 # |k * g''_phi| < 2.0 时，单鞍点渐近 1/sqrt(j k g''_phi) 退化发散，改为精确 16 点周期梯形积分
-                ring_caustic = (np.abs(self.k * gpp_phi_e) < 2.0) & (np.abs(rho_1s) < 0.5) & np.isfinite(re_fse) & (re_fse > -45.0)
-                if has_stokes:
-                    ring_caustic = ring_caustic & (~stokes_bad)
                 if np.any(ring_caustic):
                     rc_idx = np.where(ring_caustic)[0]
                     n_phi_q = 16
@@ -1788,7 +3183,7 @@ class BatchChouPathakSolver:
                     fe_c = fs_c - a0_c * dx_c ** 2 - a1_c * dy_c ** 2 - 2.0 * cc_c * dx_c * dy_c
                     m_rep = np.repeat(m_glob[rc_idx], n_phi_q)
                     Sl_rep = np.repeat(Sl_p[rc_idx], n_phi_q, axis=0)
-                    Fe_q = self._fbar_flat(xe_c.ravel(), ye_c.ravel(), Sl_rep, m_rep).reshape(rc_idx.size, n_phi_q, 3)
+                    Fe_q = self._fbar_flat(xe_c.ravel(), ye_c.ravel(), Sl_rep, m_rep, use_numba=use_numba).reshape(rc_idx.size, n_phi_q, 3)
                     w_q = ((2.0 * _PI / n_phi_q) * jac_p[rc_idx, None] / (1j * self.k * gpd_c)) * np.exp(1j * self.k * fe_c)
                     if use_ho:
                         w_q = w_q * scale_q_p[rc_idx, None]
@@ -1840,7 +3235,7 @@ class BatchChouPathakSolver:
                     fe_c = fs_c - a0_c * dx_c ** 2 - a1_c * dy_c ** 2 - 2.0 * cc_c * dx_c * dy_c
                     m_rep = np.repeat(m_glob[sb_idx], n_phi_s)
                     Sl_rep = np.repeat(Sl_p[sb_idx], n_phi_s, axis=0)
-                    Fe_q = self._fbar_flat(xe_c.ravel(), ye_c.ravel(), Sl_rep, m_rep).reshape(sb_idx.size, n_phi_s, 3)
+                    Fe_q = self._fbar_flat(xe_c.ravel(), ye_c.ravel(), Sl_rep, m_rep, use_numba=use_numba).reshape(sb_idx.size, n_phi_s, 3)
                     gpd_safe = np.where(np.abs(gpd_c) > 1e-12, gpd_c, np.nan)
                     w_q = (dphi_s * wt_s[None, :] * jac_p[sb_idx, None] / (1j * self.k * gpd_safe)) * np.exp(1j * self.k * fe_c)
                     if use_ho:

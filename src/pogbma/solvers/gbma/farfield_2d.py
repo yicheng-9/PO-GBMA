@@ -508,6 +508,80 @@ def _contract_modes_2d(
     return E_out
 
 
+def predict_edge_saddle_chebyshev_2d(
+    batch,
+    u_ce: np.ndarray,
+    v_ce: np.ndarray,
+    u_min: float,
+    u_max: float,
+    v_min: float,
+    v_max: float,
+    idx_edge: np.ndarray,
+    mode: str = "auto",
+    anchor_cap: int = 9,
+    quad_probe_thresh: float = 0.22,
+    quad_probe_ratio: float = 0.02,
+    use_numba: bool = True,
+    use_halley: bool = True,
+) -> tuple[np.ndarray | None, bool]:
+    """改进 2：2D 稀疏锚点 Chebyshev 延拓预测全张量网格 (K_eu × K_ev) 的边缘复鞍点初值 φ_init。
+
+    策略：
+    - `mode='off'` 或网格尺寸 < 9×9：跳过延拓；
+    - `mode='auto'`（默认）：先在 4 个角点探测二阶 Citardauq 初值超阈比例（< 0.5 ms）；
+      若 <= 2%（大电尺寸窄角区，二阶初值本身已 1 步 Halley 全收敛），直接跳过延拓零额外开销；
+      若 > 2%（宽角/强曲率/中电尺寸区，Cardano 回退率高），自动在 K_au × K_av（如 5×5）粗锚点
+      精确求解鞍点并经可分离 2D Chebyshev 矩阵预测全网格初值，将 Cardano 回退率压至近零；
+    - `mode='always'`：强制执行粗锚点延拓（用于消融实验与回归测试）。
+    """
+    mode_l = str(mode).strip().lower()
+    K_eu, K_ev = int(u_ce.size), int(v_ce.size)
+    if mode_l == "off" or K_eu < 9 or K_ev < 9 or idx_edge.size == 0:
+        return None, False
+
+    if mode_l == "auto":
+        uc = np.array([u_min, u_min, u_max, u_max], dtype=float)
+        vc = np.array([v_min, v_max, v_min, v_max], dtype=float)
+        r2_c = uc * uc + vc * vc
+        sc_c = np.where(r2_c > 0.990, np.sqrt(0.990 / np.maximum(r2_c, 1e-12)), 1.0)
+        uc_s, vc_s = uc * sc_c, vc * sc_c
+        cc_s = np.sqrt(np.maximum(1.0 - uc_s * uc_s - vc_s * vc_s, 1e-6))
+        S_corners = np.column_stack([uc_s, vc_s, cc_s])
+        ratio = batch.probe_edge_quad_seed_ratio(S_corners, beam_idx=idx_edge, thresh=quad_probe_thresh)
+        if ratio <= float(quad_probe_ratio):
+            return None, False
+
+    K_au = min(int(anchor_cap), max(5, K_eu // 4))
+    K_av = min(int(anchor_cap), max(5, K_ev // 4))
+    u_anc, Wu_a = _chebyshev_barycentric_matrix(u_ce, u_min, u_max, K_au)
+    v_anc, Wv_a = _chebyshev_barycentric_matrix(v_ce, v_min, v_max, K_av)
+    Ua, Va = np.meshgrid(u_anc, v_anc, indexing="ij")
+    r2_a = Ua * Ua + Va * Va
+    sc_a = np.where(r2_a > 0.990, np.sqrt(0.990 / np.maximum(r2_a, 1e-12)), 1.0)
+    Ua_s, Va_s = Ua * sc_a, Va * sc_a
+    Ca_s = np.sqrt(np.maximum(1.0 - Ua_s * Ua_s - Va_s * Va_s, 1e-6))
+    S_anc = np.column_stack([Ua_s.ravel(), Va_s.ravel(), Ca_s.ravel()])
+
+    phi_anc = batch.solve_edge_saddles_only(
+        S_anc, beam_idx=idx_edge, use_halley=use_halley, use_numba=use_numba,
+    ).reshape(idx_edge.size, K_au, K_av)
+
+    # 可分离 2D Chebyshev 插值：(M_e, K_au, K_av) -> (M_e, K_eu, K_ev)
+    tmp = np.matmul(Wu_a[None, :, :], phi_anc)
+    phi_init = np.matmul(tmp, Wv_a.T[None, :, :]).reshape(idx_edge.size, K_eu * K_ev)
+
+    # 若单束在锚点上存在异常大虚部、非有限值或逼近 ±π/2 支割线，屏蔽该束延拓使其安全走逐点求解
+    bad_anc = np.any(
+        (~np.isfinite(phi_anc))
+        | (np.abs(np.imag(phi_anc)) > 2.6)
+        | (np.abs(np.real(phi_anc)) > 1.45),
+        axis=(1, 2),
+    )
+    if np.any(bad_anc):
+        phi_init[bad_anc, :] = np.nan
+    return phi_init, True
+
+
 def _eval_farfield_uv_points_2d(
     expansion,
     u_pts: np.ndarray,
@@ -518,6 +592,8 @@ def _eval_farfield_uv_points_2d(
     edge_gram_tol: float = 3e-5,
     prefer_backend: str = "auto",
     grid_uv: tuple[np.ndarray, np.ndarray] | None = None,
+    edge_continuation: str = "auto",
+    edge_prune_db: float | None = -125.0,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """在任意 N_pts 个 2D 方向余弦点 (u_pts, v_pts) 上通过统一 2D 引擎一次性合成远场 (E_far, H_far)。"""
     t_all0 = time.perf_counter()
@@ -687,6 +763,7 @@ def _eval_farfield_uv_points_2d(
     edge_backend = "none"
     t_edge_eval = 0.0
     t_edge_synth = 0.0
+    edge_cont_used = False
 
     if idx_edge.size > 0:
         t0 = time.perf_counter()
@@ -706,9 +783,14 @@ def _eval_farfield_uv_points_2d(
         Ce_s = np.sqrt(np.maximum(1.0 - Ue_s * Ue_s - Ve_s * Ve_s, 1e-6))
         S_ce = np.column_stack([Ue_s.ravel(), Ve_s.ravel(), Ce_s.ravel()])
 
+        phi_init_e, edge_cont_used = predict_edge_saddle_chebyshev_2d(
+            batch, u_ce, v_ce, u_min, u_max, v_min, v_max, idx_edge, mode=edge_continuation,
+        )
+
         P_edge = batch.evaluate_all_beams(
             S_ce, skip_interior_edge=(idx_esc.size > 0 or idx_cand.size < 64),
             edge_sigma=edge_sigma, beam_idx=idx_edge,
+            phi_init=phi_init_e, edge_prune_db=edge_prune_db,
         )
         t_edge_eval = (time.perf_counter() - t0) * 1e3
 
@@ -792,6 +874,11 @@ def _eval_farfield_uv_points_2d(
         "int_rank": int(int_rank),
         "int_n_ch": int(int_n_ch),
         "edge_rank": int(edge_rank),
+        "edge_continuation_used": bool(edge_cont_used),
+        "edge_pruned_ratio": float(getattr(batch, "last_edge_pruned_ratio", 0.0)),
+        "edge_pre_pruned_ratio": float(getattr(batch, "last_edge_pre_pruned_ratio", 0.0)),
+        "edge_cardano_ratio": float(getattr(batch, "last_edge_cardano_ratio", 0.0)),
+        "edge_cont_ratio": float(getattr(batch, "last_edge_cont_ratio", 0.0)),
         "t_int_eval_ms": float(t_int_eval),
         "t_int_synth_ms": float(t_int_synth),
         "t_edge_eval_ms": float(t_edge_eval),
@@ -813,6 +900,8 @@ def compute_fpo_gbma_far_field_2d(
     use_lowrank_interior: bool = True,
     edge_gram_tol: float = 3e-5,
     prefer_backend: str = "auto",
+    edge_continuation: str = "auto",
+    edge_prune_db: float | None = -125.0,
 ):
     """一次性计算全 2D 方向余弦平面 (u, v) 远场立体方向图（单反与双反通用）。
 
@@ -835,6 +924,8 @@ def compute_fpo_gbma_far_field_2d(
         edge_sigma=edge_sigma, use_lowrank_interior=use_lowrank_interior,
         edge_gram_tol=edge_gram_tol, prefer_backend=prefer_backend,
         grid_uv=(u_1d, v_1d),
+        edge_continuation=edge_continuation,
+        edge_prune_db=edge_prune_db,
     )
     Nu, Nv = U.shape
     return E_flat.reshape(Nu, Nv, 3), H_flat.reshape(Nu, Nv, 3), U, V, info
@@ -850,6 +941,8 @@ def compute_fpo_gbma_far_field_cuts(
     use_lowrank_interior: bool = True,
     edge_gram_tol: float = 3e-5,
     prefer_backend: str = "auto",
+    edge_continuation: str = "auto",
+    edge_prune_db: float | None = -125.0,
 ):
     """统一多切面远场求解器：按切面数与 2D 节点成本比自动选择 1D 快速切面或共享 2D 一次性引擎。
 
@@ -944,6 +1037,7 @@ def compute_fpo_gbma_far_field_cuts(
         expansion, u_stack, v_stack, origin=origin_arr,
         edge_sigma=edge_sigma, use_lowrank_interior=use_lowrank_interior,
         edge_gram_tol=edge_gram_tol, prefer_backend=prefer_backend,
+        edge_continuation=edge_continuation, edge_prune_db=edge_prune_db,
     )
     cuts = {}
     for i, p in enumerate(phis):
