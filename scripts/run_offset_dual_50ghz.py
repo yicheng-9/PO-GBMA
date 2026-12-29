@@ -477,9 +477,8 @@ def run_benchmark(cfg: OffsetDual50GHzConfig, show: bool = False):
 
     surf_gb = analytically_shift_beams_to_surface(
         main_refl, O_ext[keep_mask], dirs_ext[keep_mask], e1_ext[keep_mask], e2_ext[keep_mask],
-        L_ext[keep_mask], b_ext[keep_mask], c_x, c_y, k, dual_pol=True,
+        L_ext[keep_mask], b_ext[keep_mask], c_x, c_y, k, dual_pol=True, dx_eff=dx_eff,
     )
-    surf_gb.dx_eff = dx_eff
     t_s2 = time.perf_counter() - ts2
 
     ts3 = time.perf_counter()

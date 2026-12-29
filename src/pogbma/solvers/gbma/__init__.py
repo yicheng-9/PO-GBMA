@@ -64,6 +64,7 @@ from pogbma.solvers.gbma.dual_stage import (
     subreflector_geometric_bandwidth_deg,
     subreflector_spatial_bandwidth_deg,
     SubreflectorGBMA,
+    solve_hybrid_dual_far_field,
     VirtualFeedGBExpansion,
     DualStageGBMAExpansion,
 )
@@ -128,6 +129,7 @@ __all__ = [
     "subreflector_geometric_bandwidth_deg",
     "subreflector_spatial_bandwidth_deg",
     "SubreflectorGBMA",
+    "solve_hybrid_dual_far_field",
     "VirtualFeedGBExpansion",
     "DualStageGBMAExpansion",
     "reflect_gaussian_beam_abcd",

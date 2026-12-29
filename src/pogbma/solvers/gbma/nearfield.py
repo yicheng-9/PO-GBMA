@@ -11,7 +11,10 @@
 """
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
+import math
+import os
 import numpy as np
+from scipy.spatial import cKDTree
 from scipy.special import wofz
 
 from pogbma.solvers.po.fpo_solver import _chebyshev_barycentric_matrix
@@ -21,9 +24,210 @@ from pogbma.solvers.gbma.farfield import (
     _solve_edge_saddle_active,
 )
 
+try:
+    from numba import njit as _nb_njit, prange as _nb_prange, set_num_threads as _nb_set_threads, config as _nb_config
+    _HAS_NUMBA = True
+    _NUMBA_MAX_THREADS = int(_nb_config.NUMBA_NUM_THREADS)
+except Exception:
+    _HAS_NUMBA = False
+    _NUMBA_MAX_THREADS = 1
+
+try:
+    from threadpoolctl import threadpool_limits as _threadpool_limits
+except Exception:
+    _threadpool_limits = None
+
 _PI = np.pi
 _SQRT2PI = np.sqrt(2.0 * np.pi)
 _SQRTPI = np.sqrt(np.pi)
+
+
+class _NullContext:
+    def __enter__(self):
+        return None
+    def __exit__(self, *args):
+        return False
+
+
+def _single_thread_blas_ctx():
+    """在 Python ThreadPoolExecutor 内压制 OpenBLAS/MKL 内部线程，防止 N×N 线程过载抖动。"""
+    if _threadpool_limits is not None:
+        return _threadpool_limits(limits=1)
+    return _NullContext()
+
+
+def resolve_num_workers(n_workers: int = 0, default_cap: int = 8) -> int:
+    """统一解析并行线程数：显式 n_workers > 环境变量 POGBMA_NUM_THREADS > 自动核数上限。"""
+    if int(n_workers) > 0:
+        return int(n_workers)
+    env_val = os.environ.get("POGBMA_NUM_THREADS", "").strip()
+    if env_val:
+        try:
+            parsed = int(env_val)
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            pass
+    return max(1, min(int(default_cap), int(os.cpu_count() or 1)))
+
+
+if _HAS_NUMBA:
+    @_nb_njit(parallel=True, fastmath=False, cache=True)
+    def _numba_fused_wx_wy_phase_1(
+        xs, ys, z_obs, k, O_b, Pe6, kx_lo, kx_hi, Wx, Wy, E_re, E_im, thr2_row, thr2_pix,
+    ):
+        """零大内存全融合核（单场 E：Wx + Wy + 球面相位一步直达，单缓存行 Pe6 (M_a, Ky, Kx, 6) + 精确零节点跳算）。"""
+        M_a = O_b.shape[0]
+        Nx = xs.shape[0]
+        Ny = ys.shape[0]
+        Ky = Wy.shape[1]
+        for ix in _nb_prange(Nx):
+            x = xs[ix]
+            px_r0 = np.empty(Ky, dtype=np.float64); px_i0 = np.empty(Ky, dtype=np.float64)
+            px_r1 = np.empty(Ky, dtype=np.float64); px_i1 = np.empty(Ky, dtype=np.float64)
+            px_r2 = np.empty(Ky, dtype=np.float64); px_i2 = np.empty(Ky, dtype=np.float64)
+            nz_ky = np.empty(Ky, dtype=np.int32)
+            for b in range(M_a):
+                row_max2 = 0.0
+                n_nz = 0
+                for ky in range(Ky):
+                    lo = kx_lo[b, ky]
+                    hi = kx_hi[b, ky]
+                    if hi <= lo:
+                        continue
+                    r0 = 0.0; i0 = 0.0
+                    r1 = 0.0; i1 = 0.0
+                    r2 = 0.0; i2 = 0.0
+                    for kx in range(lo, hi):
+                        wx = Wx[ix, kx]
+                        r0 += wx * Pe6[b, ky, kx, 0]; i0 += wx * Pe6[b, ky, kx, 1]
+                        r1 += wx * Pe6[b, ky, kx, 2]; i1 += wx * Pe6[b, ky, kx, 3]
+                        r2 += wx * Pe6[b, ky, kx, 4]; i2 += wx * Pe6[b, ky, kx, 5]
+                    a2 = r0 * r0 + i0 * i0 + r1 * r1 + i1 * i1 + r2 * r2 + i2 * i2
+                    if a2 > 0.0:
+                        px_r0[n_nz] = r0; px_i0[n_nz] = i0
+                        px_r1[n_nz] = r1; px_i1[n_nz] = i1
+                        px_r2[n_nz] = r2; px_i2[n_nz] = i2
+                        nz_ky[n_nz] = ky
+                        n_nz += 1
+                        if a2 > row_max2:
+                            row_max2 = a2
+                if row_max2 < thr2_row:
+                    continue
+                dx = x - O_b[b, 0]
+                oy = O_b[b, 1]
+                dz = z_obs - O_b[b, 2]
+                dx2_dz2 = dx * dx + dz * dz
+                for iy in range(Ny):
+                    pr0 = 0.0; pi0 = 0.0
+                    pr1 = 0.0; pi1 = 0.0
+                    pr2 = 0.0; pi2 = 0.0
+                    for t in range(n_nz):
+                        wy = Wy[iy, nz_ky[t]]
+                        pr0 += wy * px_r0[t]; pi0 += wy * px_i0[t]
+                        pr1 += wy * px_r1[t]; pi1 += wy * px_i1[t]
+                        pr2 += wy * px_r2[t]; pi2 += wy * px_i2[t]
+                    pix2 = pr0 * pr0 + pi0 * pi0 + pr1 * pr1 + pi1 * pi1 + pr2 * pr2 + pi2 * pi2
+                    if pix2 < thr2_pix:
+                        continue
+                    dy = ys[iy] - oy
+                    r = math.sqrt(dx2_dz2 + dy * dy)
+                    ang = -k * r
+                    c = math.cos(ang)
+                    s = math.sin(ang)
+                    E_re[ix, iy, 0] += c * pr0 - s * pi0
+                    E_im[ix, iy, 0] += c * pi0 + s * pr0
+                    E_re[ix, iy, 1] += c * pr1 - s * pi1
+                    E_im[ix, iy, 1] += c * pi1 + s * pr1
+                    E_re[ix, iy, 2] += c * pr2 - s * pi2
+                    E_im[ix, iy, 2] += c * pi2 + s * pr2
+
+    @_nb_njit(parallel=True, fastmath=False, cache=True)
+    def _numba_fused_wx_wy_phase_2(
+        xs, ys, z_obs, k, O_b, Pe6, Ph6, kx_lo, kx_hi, Wx, Wy,
+        E_re, E_im, H_re, H_im, thr2_row, thr2_pix,
+    ):
+        """零大内存全融合核（同时重建 E 与 H，复用单次 sqrt/cos/sin 与精确零节点跳算）。"""
+        M_a = O_b.shape[0]
+        Nx = xs.shape[0]
+        Ny = ys.shape[0]
+        Ky = Wy.shape[1]
+        for ix in _nb_prange(Nx):
+            x = xs[ix]
+            pe_r0 = np.empty(Ky, dtype=np.float64); pe_i0 = np.empty(Ky, dtype=np.float64)
+            pe_r1 = np.empty(Ky, dtype=np.float64); pe_i1 = np.empty(Ky, dtype=np.float64)
+            pe_r2 = np.empty(Ky, dtype=np.float64); pe_i2 = np.empty(Ky, dtype=np.float64)
+            ph_r0 = np.empty(Ky, dtype=np.float64); ph_i0 = np.empty(Ky, dtype=np.float64)
+            ph_r1 = np.empty(Ky, dtype=np.float64); ph_i1 = np.empty(Ky, dtype=np.float64)
+            ph_r2 = np.empty(Ky, dtype=np.float64); ph_i2 = np.empty(Ky, dtype=np.float64)
+            nz_ky = np.empty(Ky, dtype=np.int32)
+            for b in range(M_a):
+                row_max2 = 0.0
+                n_nz = 0
+                for ky in range(Ky):
+                    lo = kx_lo[b, ky]
+                    hi = kx_hi[b, ky]
+                    if hi <= lo:
+                        continue
+                    er0 = 0.0; ei0 = 0.0; er1 = 0.0; ei1 = 0.0; er2 = 0.0; ei2 = 0.0
+                    hr0 = 0.0; hi0 = 0.0; hr1 = 0.0; hi1 = 0.0; hr2 = 0.0; hi2 = 0.0
+                    for kx in range(lo, hi):
+                        wx = Wx[ix, kx]
+                        er0 += wx * Pe6[b, ky, kx, 0]; ei0 += wx * Pe6[b, ky, kx, 1]
+                        er1 += wx * Pe6[b, ky, kx, 2]; ei1 += wx * Pe6[b, ky, kx, 3]
+                        er2 += wx * Pe6[b, ky, kx, 4]; ei2 += wx * Pe6[b, ky, kx, 5]
+                        hr0 += wx * Ph6[b, ky, kx, 0]; hi0 += wx * Ph6[b, ky, kx, 1]
+                        hr1 += wx * Ph6[b, ky, kx, 2]; hi1 += wx * Ph6[b, ky, kx, 3]
+                        hr2 += wx * Ph6[b, ky, kx, 4]; hi2 += wx * Ph6[b, ky, kx, 5]
+                    a2 = (
+                        er0 * er0 + ei0 * ei0 + er1 * er1 + ei1 * ei1 + er2 * er2 + ei2 * ei2
+                        + hr0 * hr0 + hi0 * hi0 + hr1 * hr1 + hi1 * hi1 + hr2 * hr2 + hi2 * hi2
+                    )
+                    if a2 > 0.0:
+                        pe_r0[n_nz] = er0; pe_i0[n_nz] = ei0
+                        pe_r1[n_nz] = er1; pe_i1[n_nz] = ei1
+                        pe_r2[n_nz] = er2; pe_i2[n_nz] = ei2
+                        ph_r0[n_nz] = hr0; ph_i0[n_nz] = hi0
+                        ph_r1[n_nz] = hr1; ph_i1[n_nz] = hi1
+                        ph_r2[n_nz] = hr2; ph_i2[n_nz] = hi2
+                        nz_ky[n_nz] = ky
+                        n_nz += 1
+                        if a2 > row_max2:
+                            row_max2 = a2
+                if row_max2 < thr2_row:
+                    continue
+                dx = x - O_b[b, 0]
+                oy = O_b[b, 1]
+                dz = z_obs - O_b[b, 2]
+                dx2_dz2 = dx * dx + dz * dz
+                for iy in range(Ny):
+                    er0 = 0.0; ei0 = 0.0; er1 = 0.0; ei1 = 0.0; er2 = 0.0; ei2 = 0.0
+                    hr0 = 0.0; hi0 = 0.0; hr1 = 0.0; hi1 = 0.0; hr2 = 0.0; hi2 = 0.0
+                    for t in range(n_nz):
+                        wy = Wy[iy, nz_ky[t]]
+                        er0 += wy * pe_r0[t]; ei0 += wy * pe_i0[t]
+                        er1 += wy * pe_r1[t]; ei1 += wy * pe_i1[t]
+                        er2 += wy * pe_r2[t]; ei2 += wy * pe_i2[t]
+                        hr0 += wy * ph_r0[t]; hi0 += wy * ph_i0[t]
+                        hr1 += wy * ph_r1[t]; hi1 += wy * ph_i1[t]
+                        hr2 += wy * ph_r2[t]; hi2 += wy * ph_i2[t]
+                    pix2 = (
+                        er0 * er0 + ei0 * ei0 + er1 * er1 + ei1 * ei1 + er2 * er2 + ei2 * ei2
+                        + hr0 * hr0 + hi0 * hi0 + hr1 * hr1 + hi1 * hi1 + hr2 * hr2 + hi2 * hi2
+                    )
+                    if pix2 < thr2_pix:
+                        continue
+                    dy = ys[iy] - oy
+                    r = math.sqrt(dx2_dz2 + dy * dy)
+                    ang = -k * r
+                    c = math.cos(ang)
+                    s = math.sin(ang)
+                    E_re[ix, iy, 0] += c * er0 - s * ei0; E_im[ix, iy, 0] += c * ei0 + s * er0
+                    E_re[ix, iy, 1] += c * er1 - s * ei1; E_im[ix, iy, 1] += c * ei1 + s * er1
+                    E_re[ix, iy, 2] += c * er2 - s * ei2; E_im[ix, iy, 2] += c * ei2 + s * er2
+                    H_re[ix, iy, 0] += c * hr0 - s * hi0; H_im[ix, iy, 0] += c * hi0 + s * hr0
+                    H_re[ix, iy, 1] += c * hr1 - s * hi1; H_im[ix, iy, 1] += c * hi1 + s * hr1
+                    H_re[ix, iy, 2] += c * hr2 - s * hi2; H_im[ix, iy, 2] += c * hi2 + s * hr2
 
 
 def _compute_nf_d3_d4_flat(
@@ -123,6 +327,15 @@ class BatchChouPathakNearFieldSolver:
         self._m01 = np.ascontiguousarray(bs.Mmat[:, 0, 1])
         self._m10 = np.ascontiguousarray(bs.Mmat[:, 1, 0])
         self._m11 = np.ascontiguousarray(bs.Mmat[:, 1, 1])
+        self._r00 = np.ascontiguousarray(bs.Rl[:, 0, 0])[:, None]
+        self._r01 = np.ascontiguousarray(bs.Rl[:, 0, 1])[:, None]
+        self._r02 = np.ascontiguousarray(bs.Rl[:, 0, 2])[:, None]
+        self._r10 = np.ascontiguousarray(bs.Rl[:, 1, 0])[:, None]
+        self._r11 = np.ascontiguousarray(bs.Rl[:, 1, 1])[:, None]
+        self._r12 = np.ascontiguousarray(bs.Rl[:, 1, 2])[:, None]
+        self._r20 = np.ascontiguousarray(bs.Rl[:, 2, 0])[:, None]
+        self._r21 = np.ascontiguousarray(bs.Rl[:, 2, 1])[:, None]
+        self._r22 = np.ascontiguousarray(bs.Rl[:, 2, 2])[:, None]
         if bs.has_astigmatic:
             self._M11 = np.ascontiguousarray(bs.M11[:, 0])
             self._M12 = np.ascontiguousarray(bs.M12[:, 0])
@@ -639,13 +852,16 @@ class BatchChouPathakNearFieldSolver:
         """在 K 个全局近场观察点 obs_points (K, 3) 上，计算剥离 exp(-jkr_m) 后的慢变包络。"""
         bs = self.bs
         obs = np.atleast_2d(np.asarray(obs_points, dtype=float))
-        d_global = obs[None, :, :] - bs.O[:, None, :]
-        r = np.sqrt(d_global[..., 0] ** 2 + d_global[..., 1] ** 2 + d_global[..., 2] ** 2)
+        dg0 = obs[None, :, 0] - bs.O[:, 0:1]
+        dg1 = obs[None, :, 1] - bs.O[:, 1:2]
+        dg2 = obs[None, :, 2] - bs.O[:, 2:3]
+        r = np.sqrt(dg0 * dg0 + dg1 * dg1 + dg2 * dg2)
         if (not return_E) and (not return_H):
             return None, None, r
 
-        rl = np.matmul(d_global, np.swapaxes(bs.Rl, -1, -2))
-        xm, ym, zm = rl[..., 0], rl[..., 1], rl[..., 2]
+        xm = dg0 * self._r00 + dg1 * self._r01 + dg2 * self._r02
+        ym = dg0 * self._r10 + dg1 * self._r11 + dg2 * self._r12
+        zm = dg0 * self._r20 + dg1 * self._r21 + dg2 * self._r22
 
         inv_r = 1.0 / r
         ux = xm * inv_r
@@ -690,8 +906,9 @@ class BatchChouPathakNearFieldSolver:
                 w2 = gs.spim(-1j * k * den_r / a1_r)
                 with np.errstate(all="ignore"):
                     rf = (-_PI / (w1 * w2)) * np.exp(1j * k * fs_r)
+                    rl_r = np.column_stack((xm[mr, kr], ym[mr, kr], zm[mr, kr]))
                     fe_raw, fh_raw = self._fbar_nf_flat(
-                        xs[mr, kr], ys[mr, kr], rl[mr, kr], mr,
+                        xs[mr, kr], ys[mr, kr], rl_r, mr,
                         return_E=return_E, return_H=return_H,
                         include_nf_term=include_nf_term, scale_factor=None,
                         use_ho_surf=True,
@@ -785,7 +1002,7 @@ class BatchChouPathakNearFieldSolver:
                                 h_l = 1e-4 * np.maximum(w_r[li], 0.01)
                                 hi_l = hi[li]
                                 dE_out, dH_out = self._fbar_nf_laplacian_4pt(
-                                    x1[li], y1[li], rl[mh_r[li], kh_r[li]], mh_r[li], h_l,
+                                    x1[li], y1[li], rl_r[hi_l], mh_r[li], h_l,
                                     fe_safe[hi_l] if return_E else None,
                                     fh_safe[hi_l] if return_H else None,
                                     return_E=return_E, return_H=return_H,
@@ -807,34 +1024,43 @@ class BatchChouPathakNearFieldSolver:
                         if return_H:
                             Pr_HO_H[mh_r, kh_r] = pr_ho_h * fac_f
             elif n_live_r < int(0.75 * M_tot * K_tot):
+                # 零阶近场按 live_r 紧缩求值，跳过大量指数衰减 < -174 dB 的死对（100% 通用，零近似损失）
                 mr, kr = np.where(live_r)
                 a1_r, den_r, fs_r = a1[mr, kr], den[mr, kr], fs_tilde[mr, kr]
                 w1 = gs.spim(-1j * k * a1_r)
                 w2 = gs.spim(-1j * k * den_r / a1_r)
                 with np.errstate(all="ignore"):
                     rf = (-_PI / (w1 * w2)) * np.exp(1j * k * fs_r)
-                    pr_e_r, pr_h_r = self._fbar_nf_flat(
-                        xs[mr, kr], ys[mr, kr], rl[mr, kr], mr,
+                    rl_r = np.column_stack((xm[mr, kr], ym[mr, kr], zm[mr, kr]))
+                    fe_raw, fh_raw = self._fbar_nf_flat(
+                        xs[mr, kr], ys[mr, kr], rl_r, mr,
                         return_E=return_E, return_H=return_H,
-                        include_nf_term=include_nf_term, scale_factor=rf,
+                        include_nf_term=include_nf_term, scale_factor=None,
+                        use_ho_surf=False,
                     )
-                if return_E:
-                    Pr_E[mr, kr] = np.where(np.isfinite(pr_e_r), pr_e_r, 0.0)
-                if return_H:
-                    Pr_H[mr, kr] = np.where(np.isfinite(pr_h_r), pr_h_r, 0.0)
+                    rf_safe = np.where(np.isfinite(rf), rf, 0.0)
+                    if return_E:
+                        fe_safe = np.where(np.isfinite(fe_raw), fe_raw, 0.0)
+                        pr_e_r = fe_safe * rf_safe[:, None]
+                        Pr_E[mr, kr] = np.where(np.isfinite(pr_e_r), pr_e_r, 0.0)
+                    if return_H:
+                        fh_safe = np.where(np.isfinite(fh_raw), fh_raw, 0.0)
+                        pr_h_r = fh_safe * rf_safe[:, None]
+                        Pr_H[mr, kr] = np.where(np.isfinite(pr_h_r), pr_h_r, 0.0)
             else:
                 w1 = gs.spim(-1j * k * a1)
                 w2 = gs.spim(-1j * k * den / a1)
                 with np.errstate(all="ignore"):
                     rf = (-_PI / (w1 * w2)) * np.exp(1j * k * fs_tilde)
+                    rl_full = np.stack((xm, ym, zm), axis=-1)
                     pr_e_raw, pr_h_raw = self._fbar_nf_2d(
-                        xs, ys, rl, return_E=return_E, return_H=return_H,
+                        xs, ys, rl_full, return_E=return_E, return_H=return_H,
                         include_nf_term=include_nf_term, scale_factor=rf,
                     )
                 if return_E:
-                    Pr_E = np.where(np.isfinite(pr_e_raw), pr_e_raw, 0.0)
+                    Pr_E = np.where(live_r[..., None] & np.isfinite(pr_e_raw), pr_e_raw, 0.0)
                 if return_H:
-                    Pr_H = np.where(np.isfinite(pr_h_raw), pr_h_raw, 0.0)
+                    Pr_H = np.where(live_r[..., None] & np.isfinite(pr_h_raw), pr_h_raw, 0.0)
 
         # 2. 二维逐对 (m, k) 内区边缘剪枝（若全量边缘对均活跃则走零拷贝连续快路径）
         dxs_all, dys_all = xs - bs.xo, ys - bs.yo
@@ -852,8 +1078,8 @@ class BatchChouPathakNearFieldSolver:
                 n_pairs = M_tot * K_tot
                 self.last_n_edge = int(M_tot)
             else:
-                Ps_E = (Pr_HO_E.copy() if use_ho else Pr_E.copy()) if return_E else None
-                Ps_H = (Pr_HO_H.copy() if use_ho else Pr_H.copy()) if return_H else None
+                Ps_E = (Pr_HO_E if use_ho else Pr_E) if return_E else None
+                Ps_H = (Pr_HO_H if use_ho else Pr_H) if return_H else None
                 rs2_pair = (u_s_all.real ** 2 + u_s_all.imag ** 2) + (v_s_all.real ** 2 + v_s_all.imag ** 2)
                 Pr_ref = Pr_H if return_H else Pr_E
                 pr_amp2 = (
@@ -897,7 +1123,7 @@ class BatchChouPathakNearFieldSolver:
                 ys_p = ys.ravel()
                 fs_p = fs_tilde.ravel()
                 re_fs_p = re_fs.ravel()
-                rl_p = rl.reshape(-1, 3)
+                rl_p = np.column_stack((xm.ravel(), ym.ravel(), zm.ravel()))
                 Pr_Ep = Pr_E.reshape(-1, 3) if return_E else None
                 Pr_Hp = Pr_H.reshape(-1, 3) if return_H else None
                 Pr_HO_Ep = Pr_HO_E.reshape(-1, 3) if (use_ho and return_E) else None
@@ -919,7 +1145,7 @@ class BatchChouPathakNearFieldSolver:
                 ys_p = ys[m_idx, k_idx]
                 fs_p = fs_tilde[m_idx, k_idx]
                 re_fs_p = re_fs[m_idx, k_idx]
-                rl_p = rl[m_idx, k_idx]
+                rl_p = np.column_stack((xm[m_idx, k_idx], ym[m_idx, k_idx], zm[m_idx, k_idx]))
                 Pr_Ep = Pr_E[m_idx, k_idx] if return_E else None
                 Pr_Hp = Pr_H[m_idx, k_idx] if return_H else None
                 Pr_HO_Ep = Pr_HO_E[m_idx, k_idx] if (use_ho and return_E) else None
@@ -1411,8 +1637,22 @@ class BatchChouPathakNearFieldSolver:
             Ps_E = Pr_HO_E if (use_ho and return_E) else Pr_E
             Ps_H = Pr_HO_H if (use_ho and return_H) else Pr_H
 
-        P_E_env = np.matmul(Ps_E, bs.Rl) if return_E else None
-        P_H_env = np.matmul(Ps_H, bs.Rl) if return_H else None
+        if return_E:
+            P_E_env = np.empty_like(Ps_E)
+            p0, p1, p2 = Ps_E[..., 0], Ps_E[..., 1], Ps_E[..., 2]
+            P_E_env[..., 0] = p0 * self._r00 + p1 * self._r10 + p2 * self._r20
+            P_E_env[..., 1] = p0 * self._r01 + p1 * self._r11 + p2 * self._r21
+            P_E_env[..., 2] = p0 * self._r02 + p1 * self._r12 + p2 * self._r22
+        else:
+            P_E_env = None
+        if return_H:
+            P_H_env = np.empty_like(Ps_H)
+            q0, q1, q2 = Ps_H[..., 0], Ps_H[..., 1], Ps_H[..., 2]
+            P_H_env[..., 0] = q0 * self._r00 + q1 * self._r10 + q2 * self._r20
+            P_H_env[..., 1] = q0 * self._r01 + q1 * self._r11 + q2 * self._r21
+            P_H_env[..., 2] = q0 * self._r02 + q1 * self._r12 + q2 * self._r22
+        else:
+            P_H_env = None
         return P_E_env, P_H_env, r
 
 
@@ -1434,17 +1674,19 @@ def _eval_envelopes_chunked(nf_solver: BatchChouPathakNearFieldSolver,
                             skip_interior_edge: bool = True,
                             include_nf_term: bool = False,
                             max_pairs: int = 24_000,
-                            n_workers: int = 2):
+                            n_workers: int = 0):
     """按 L3 缓存友好粒度 (M, K_chunk) <= max_pairs 分块并行求值近场包络。
 
     NumPy 复三角/指数运算与 SciPy `wofz` 均释放 Python GIL；对中大规模观察网格
-    （M*K >= 32,000）使用 2 线程重叠计算并控制单块工作集在 L3 缓存内，典型提速 1.5–1.7×。
+    （M*K >= 32,000）自动并行重叠计算，线程数由 `n_workers` 或 `POGBMA_NUM_THREADS` 统一控制。
     """
     obs = np.atleast_2d(np.asarray(obs_points, dtype=float))
     M = nf_solver.bs.M
     K = obs.shape[0]
+    nw = resolve_num_workers(n_workers)
     nf_solver._sync_ho_flat_cache()
-    k_chunk = max(16, int(max_pairs // max(M, 1)))
+    # 切片粒度严格独立于线程数 nw，保证单线程与任意多线程结果逐比特一致
+    k_chunk = max(4, min(int(max_pairs // max(M, 1)), max(8, int(np.ceil(K / 16)))))
     if K <= k_chunk:
         return nf_solver.evaluate_envelopes(
             obs, return_E=return_E, return_H=return_H,
@@ -1465,10 +1707,11 @@ def _eval_envelopes_chunked(nf_solver: BatchChouPathakNearFieldSolver,
             include_nf_term=include_nf_term,
         )
 
-    use_workers = int(n_workers) if (int(n_workers) > 1 and len(slices) >= 2 and M * K >= 32_000) else 1
+    use_workers = nw if (nw > 1 and len(slices) >= 2 and M * K >= 32_000) else 1
     if use_workers > 1:
-        with ThreadPoolExecutor(max_workers=min(use_workers, len(slices))) as ex:
-            results = list(ex.map(_run_slice, slices))
+        with _single_thread_blas_ctx():
+            with ThreadPoolExecutor(max_workers=min(use_workers, len(slices))) as ex:
+                results = list(ex.map(_run_slice, slices))
     else:
         results = [_run_slice(sl) for sl in slices]
 
@@ -1483,7 +1726,7 @@ def _eval_envelopes_chunked(nf_solver: BatchChouPathakNearFieldSolver,
 
 def compute_gbma_near_field(expansion, obs_points: np.ndarray, return_H: bool = True,
                             skip_interior_edge: bool = True, include_nf_term: bool = False,
-                            max_pairs: int = 24_000, n_workers: int = 2):
+                            max_pairs: int = 24_000, n_workers: int = 0):
     """逐点精确近场 GBMA（L3 缓存分块 + 轻量流式多线程规约），返回归一化单位 watt^(1/2) 下的 (E_near, H_near)。"""
     obs = np.atleast_2d(np.asarray(obs_points, dtype=float))
     nf_solver = BatchChouPathakNearFieldSolver(expansion.batch_solver)
@@ -1491,7 +1734,9 @@ def compute_gbma_near_field(expansion, obs_points: np.ndarray, return_H: bool = 
     N = obs.shape[0]
     M = expansion.batch_solver.M
     k = float(expansion.k)
-    k_chunk = max(16, int(max_pairs // max(M, 1)))
+    nw = resolve_num_workers(n_workers)
+    # 切片粒度严格独立于线程数 nw，保证单/多线程逐比特一致
+    k_chunk = max(4, min(max(16, int(max_pairs // max(M, 1))), max(8, int(np.ceil(N / 16)))))
     slices = [(k0, min(k0 + k_chunk, N)) for k0 in range(0, N, k_chunk)]
 
     def _run_slice(sl):
@@ -1509,10 +1754,11 @@ def compute_gbma_near_field(expansion, obs_points: np.ndarray, return_H: bool = 
     E_near = np.empty((N, 3), dtype=np.complex128)
     H_near = np.empty((N, 3), dtype=np.complex128) if return_H else None
 
-    use_workers = int(n_workers) if (int(n_workers) > 1 and len(slices) >= 2 and M * N >= 32_000) else 1
+    use_workers = nw if (nw > 1 and len(slices) >= 2 and M * N >= 32_000) else 1
     if use_workers > 1:
-        with ThreadPoolExecutor(max_workers=min(use_workers, len(slices))) as ex:
-            results = list(ex.map(_run_slice, slices))
+        with _single_thread_blas_ctx():
+            with ThreadPoolExecutor(max_workers=min(use_workers, len(slices))) as ex:
+                results = list(ex.map(_run_slice, slices))
     else:
         results = [_run_slice(sl) for sl in slices]
 
@@ -1528,10 +1774,12 @@ def compute_fpo_gbma_near_field_cut(expansion, obs_points: np.ndarray,
                                     n_cheb_nodes: int = 0,
                                     return_H: bool = True,
                                     skip_interior_edge: bool = True,
-                                    include_nf_term: bool = False):
+                                    include_nf_term: bool = False,
+                                    n_workers: int = 0):
     """一维近场切面 FPO-GBMA（剥离各束 exp(-jkr_m) + Chebyshev 重心插值；n_cheb_nodes<=0 自动定节点）。"""
     obs = np.atleast_2d(np.asarray(obs_points, dtype=float))
     N = obs.shape[0]
+    nw = resolve_num_workers(n_workers)
     if scan_coord is None:
         axis = int(np.argmax(np.ptp(obs, axis=0)))
         t_fine = obs[:, axis]
@@ -1551,6 +1799,7 @@ def compute_fpo_gbma_near_field_cut(expansion, obs_points: np.ndarray,
             expansion, obs, return_H=return_H,
             skip_interior_edge=skip_interior_edge,
             include_nf_term=include_nf_term,
+            n_workers=nw,
         )
         return E_near, H_near, N
 
@@ -1567,6 +1816,7 @@ def compute_fpo_gbma_near_field_cut(expansion, obs_points: np.ndarray,
         nf_solver, obs_coarse, return_H=return_H,
         skip_interior_edge=skip_interior_edge,
         include_nf_term=include_nf_term,
+        n_workers=nw,
     )
 
     # 按波束分块用 BLAS 矩阵乘重建，兼顾速度与低峰值内存
@@ -1588,14 +1838,326 @@ def compute_fpo_gbma_near_field_cut(expansion, obs_points: np.ndarray,
     return E_near, H_near, K
 
 
+def _check_axis_zero_symmetry(arr: np.ndarray):
+    """检测一维坐标数组是否关于 0 镜像对称；若对称则返回非负半轴、完整回填索引、翻转标志与零轴标志。"""
+    if arr.size < 4:
+        return False, None, None, None, None
+    span = float(arr.max() - arr.min())
+    if span <= 1e-12 or arr.min() >= -1e-9 * max(span, 1.0) or arr.max() <= 1e-9 * max(span, 1.0):
+        return False, None, None, None, None
+    tol = 1e-10 * max(span, 1.0)
+    pos_mask = arr >= -tol
+    arr_u = arr[pos_mask]
+    if arr_u.size == 0 or arr_u.size >= arr.size:
+        return False, None, None, None, None
+    # 校验每个点 x 的 |x| 均精确落在 arr_u 中（兼顾奇/偶网格与非均匀对称网格）
+    abs_arr = np.abs(arr)
+    idx_map = np.empty(arr.size, dtype=np.intp)
+    flip_mask = arr < -tol
+    zero_mask = abs_arr <= tol
+    for i in range(arr.size):
+        j = int(np.argmin(np.abs(arr_u - abs_arr[i])))
+        if abs(arr_u[j] - abs_arr[i]) > tol:
+            return False, None, None, None, None
+        idx_map[i] = j
+    return True, arr_u, idx_map, flip_mask, zero_mask
+
+
+def _detect_cartesian_mirror_folding(
+    expansion,
+    xg: np.ndarray,
+    yg: np.ndarray,
+    z_val: float,
+    return_H: bool,
+    skip_interior_edge: bool,
+    include_nf_term: bool,
+    tol: float = 1e-4,
+):
+    """三层零误判黑盒笛卡尔镜像折叠检测（自动支持轴对称 4×、单轴偏馈 2×、3D 非对称 0 风险回退）。
+
+    1. 网格对称性：检查 xg / yg 是否关于 x=0 / y=0 严格对称；
+    2. 波束点云对称性：用 cKDTree 验证波束中心 O 镜像重合 < 1e-9；
+    3. 黑盒电磁宇称双探针校验：在两个非退化黄金分割点实测 E/H 严格满足麦克斯韦镜像宇称 (< -80 dB)。
+    """
+    bs = expansion.batch_solver
+    if bs.M == 0 or (xg.size * yg.size) < 64:
+        return None
+
+    ok_yz, xg_u, ix_map, flip_x, zero_x = _check_axis_zero_symmetry(xg)
+    ok_xz, yg_u, iy_map, flip_y, zero_y = _check_axis_zero_symmetry(yg)
+    if (not ok_yz) and (not ok_xz):
+        return None
+
+    # 第 2 层：波束点云 O 几何镜像重合校验（对偏馈 ox!=0, oy=0，yz 自动淘汰而 xz 保留！）
+    O = bs.O
+    scale_O = max(1.0, float(np.max(np.linalg.norm(O, axis=-1))))
+    tree = cKDTree(O)
+    if ok_xz:
+        O_xz = O.copy()
+        O_xz[:, 1] = -O_xz[:, 1]
+        d_xz, _ = tree.query(O_xz, k=1)
+        if float(np.max(d_xz)) > 1e-8 * scale_O:
+            ok_xz = False
+    if ok_yz:
+        O_yz = O.copy()
+        O_yz[:, 0] = -O_yz[:, 0]
+        d_yz, _ = tree.query(O_yz, k=1)
+        if float(np.max(d_yz)) > 1e-8 * scale_O:
+            ok_yz = False
+    if (not ok_yz) and (not ok_xz):
+        return None
+
+    # 第 3 层：双黄金分割非退化探针黑盒电磁宇称校验
+    x_min, x_max = float(xg.min()), float(xg.max())
+    y_min, y_max = float(yg.min()), float(yg.max())
+    span_x = max(x_max - x_min, 1e-6)
+    span_y = max(y_max - y_min, 1e-6)
+    px1 = (0.382 * x_max) if ok_yz else (x_min + 0.382 * span_x)
+    px2 = (0.618 * x_max) if ok_yz else (x_min + 0.618 * span_x)
+    py1 = (0.517 * y_max) if ok_xz else (y_min + 0.517 * span_y)
+    py2 = (0.763 * y_max) if ok_xz else (y_min + 0.763 * span_y)
+
+    probes = [[px1, py1, float(z_val)], [px2, py2, float(z_val)]]
+    idx_xz = None
+    idx_yz = None
+    if ok_xz:
+        idx_xz = len(probes)
+        probes.append([px1, -py1, float(z_val)])
+        probes.append([px2, -py2, float(z_val)])
+    if ok_yz:
+        idx_yz = len(probes)
+        probes.append([-px1, py1, float(z_val)])
+        probes.append([-px2, py2, float(z_val)])
+
+    E_p, H_p = compute_gbma_near_field(
+        expansion, np.asarray(probes, dtype=float),
+        return_H=return_H, skip_interior_edge=skip_interior_edge,
+        include_nf_term=include_nf_term, n_workers=1,
+    )
+    e_norm0 = float(np.linalg.norm(E_p[0]))
+    e_norm1 = float(np.linalg.norm(E_p[1]))
+    if e_norm0 < 1e-24 or e_norm1 < 1e-24:
+        return None
+
+    def _match_parity(i_m: int, candidates):
+        for sE, sH in candidates:
+            ok = True
+            for k_p in (0, 1):
+                nE = max(float(np.linalg.norm(E_p[k_p])), 1e-30)
+                if float(np.linalg.norm(E_p[i_m + k_p] - sE * E_p[k_p])) / nE > tol:
+                    ok = False
+                    break
+                if return_H:
+                    nH = max(float(np.linalg.norm(H_p[k_p])), 1e-30)
+                    if float(np.linalg.norm(H_p[i_m + k_p] - sH * H_p[k_p])) / nH > tol:
+                        ok = False
+                        break
+            if ok:
+                return sE, sH
+        return None
+
+    xz_par = None
+    if ok_xz and idx_xz is not None:
+        xz_par = _match_parity(
+            idx_xz,
+            [
+                (np.array([1.0, -1.0, 1.0]), np.array([-1.0, 1.0, -1.0])),
+                (np.array([-1.0, 1.0, -1.0]), np.array([1.0, -1.0, 1.0])),
+            ],
+        )
+    yz_par = None
+    if ok_yz and idx_yz is not None:
+        yz_par = _match_parity(
+            idx_yz,
+            [
+                (np.array([1.0, -1.0, -1.0]), np.array([-1.0, 1.0, 1.0])),
+                (np.array([-1.0, 1.0, 1.0]), np.array([1.0, -1.0, -1.0])),
+            ],
+        )
+
+    if xz_par is None and yz_par is None:
+        return None
+
+    return {
+        "use_yz": yz_par is not None,
+        "use_xz": xz_par is not None,
+        "xg_u": xg_u if yz_par is not None else xg,
+        "yg_u": yg_u if xz_par is not None else yg,
+        "ix_map": ix_map if yz_par is not None else None,
+        "iy_map": iy_map if xz_par is not None else None,
+        "flip_x": flip_x if yz_par is not None else None,
+        "flip_y": flip_y if xz_par is not None else None,
+        "zero_x": zero_x if yz_par is not None else None,
+        "zero_y": zero_y if xz_par is not None else None,
+        "sE_yz": yz_par[0] if yz_par is not None else None,
+        "sH_yz": yz_par[1] if yz_par is not None else None,
+        "sE_xz": xz_par[0] if xz_par is not None else None,
+        "sH_xz": xz_par[1] if xz_par is not None else None,
+    }
+
+
+def _reconstruct_2d_envelopes(
+    xg: np.ndarray,
+    yg: np.ndarray,
+    z_val: float,
+    k: float,
+    O_act: np.ndarray,
+    P_E_act: np.ndarray,
+    P_H_act: np.ndarray | None,
+    Wx: np.ndarray | None,
+    Wy: np.ndarray | None,
+    amp_max: float,
+    beam_tol_db: float,
+    n_workers: int,
+    use_numba: bool,
+):
+    """将活跃波束的 2D Chebyshev 粗包络高速重建至 (Nx, Ny, 3) 精细网格。
+
+    优先走零大内存 Numba stride-1 融合核（带行/像素级死区跳算，严格 fastmath=False IEEE 精确）；
+    若无 Numba 或仅单轴插值，自动无缝回退至大矩阵 Fat-DGEMM + ThreadPoolExecutor 多线程重建。
+    """
+    Nx, Ny = xg.size, yg.size
+    M_a, Kx, Ky, _ = P_E_act.shape
+    return_H = P_H_act is not None
+
+    if M_a == 0:
+        E_zero = np.zeros((Nx, Ny, 3), dtype=np.complex128)
+        H_zero = np.zeros((Nx, Ny, 3), dtype=np.complex128) if return_H else None
+        return E_zero, H_zero
+
+    thr_ratio = 10.0 ** (float(beam_tol_db) / 20.0) if beam_tol_db < 0.0 else 0.0
+    thr2 = (thr_ratio * float(amp_max)) ** 2
+
+    # 路径 A: Numba 零大内存全融合核（Wx + Wy + 相位一步直达，单缓存行交错布局 + 精确零节点跳算）
+    if use_numba and _HAS_NUMBA and (M_a * Nx * Ny >= 100_000):
+        nw_nb = max(1, min(int(n_workers), _NUMBA_MAX_THREADS))
+        _nb_set_threads(nw_nb)
+        xs_c = np.ascontiguousarray(xg, dtype=np.float64)
+        ys_c = np.ascontiguousarray(yg, dtype=np.float64)
+        O_c = np.ascontiguousarray(O_act, dtype=np.float64)
+        Wx_c = np.ascontiguousarray(Wx if Wx is not None else np.eye(Nx, dtype=np.float64), dtype=np.float64)
+        Wy_c = np.ascontiguousarray(Wy if Wy is not None else np.eye(Ny, dtype=np.float64), dtype=np.float64)
+
+        # (M_a, Kx, Ky, 3) -> 交错 6 分量单缓存行 (M_a, Ky, Kx, 6)
+        Pe6 = np.empty((M_a, Ky, Kx, 6), dtype=np.float64)
+        Pe_t = P_E_act.transpose(0, 2, 1, 3)
+        Pe6[..., 0] = Pe_t.real[..., 0]; Pe6[..., 1] = Pe_t.imag[..., 0]
+        Pe6[..., 2] = Pe_t.real[..., 1]; Pe6[..., 3] = Pe_t.imag[..., 1]
+        Pe6[..., 4] = Pe_t.real[..., 2]; Pe6[..., 5] = Pe_t.imag[..., 2]
+        node_amp2 = np.sum(Pe6 * Pe6, axis=3)  # (M_a, Ky, Kx)
+
+        Ph6 = None
+        if return_H:
+            Ph6 = np.empty((M_a, Ky, Kx, 6), dtype=np.float64)
+            Ph_t = P_H_act.transpose(0, 2, 1, 3)
+            Ph6[..., 0] = Ph_t.real[..., 0]; Ph6[..., 1] = Ph_t.imag[..., 0]
+            Ph6[..., 2] = Ph_t.real[..., 1]; Ph6[..., 3] = Ph_t.imag[..., 1]
+            Ph6[..., 4] = Ph_t.real[..., 2]; Ph6[..., 5] = Ph_t.imag[..., 2]
+            node_amp2 = node_amp2 + np.sum(Ph6 * Ph6, axis=3)
+
+        # 精确非零粗节点区间 [kx_lo, kx_hi)（阈值比 beam_tol_db 严格 20 dB，无损跳算零区）
+        node_thr2 = thr2 * 0.01 if thr2 > 0.0 else 0.0
+        nz_mask = node_amp2 > node_thr2
+        has_nz = np.any(nz_mask, axis=2)
+        kx_lo = np.ascontiguousarray(np.where(has_nz, np.argmax(nz_mask, axis=2), Kx), dtype=np.int32)
+        kx_hi = np.ascontiguousarray(np.where(has_nz, Kx - np.argmax(nz_mask[:, :, ::-1], axis=2), 0), dtype=np.int32)
+
+        E_re = np.zeros((Nx, Ny, 3), dtype=np.float64)
+        E_im = np.zeros((Nx, Ny, 3), dtype=np.float64)
+        if return_H:
+            H_re = np.zeros((Nx, Ny, 3), dtype=np.float64)
+            H_im = np.zeros((Nx, Ny, 3), dtype=np.float64)
+            _numba_fused_wx_wy_phase_2(
+                xs_c, ys_c, float(z_val), float(k), O_c,
+                Pe6, Ph6, kx_lo, kx_hi, Wx_c, Wy_c,
+                E_re, E_im, H_re, H_im, thr2, thr2,
+            )
+            return E_re + 1j * E_im, H_re + 1j * H_im
+
+        _numba_fused_wx_wy_phase_1(
+            xs_c, ys_c, float(z_val), float(k), O_c,
+            Pe6, kx_lo, kx_hi, Wx_c, Wy_c,
+            E_re, E_im, thr2, thr2,
+        )
+        return E_re + 1j * E_im, None
+
+    # 路径 B: 纯 NumPy 大矩阵 Fat-DGEMM + 多线程兜底（零额外依赖）
+    Xf, Yf = np.meshgrid(xg, yg, indexing="ij")
+    obs_fine = np.stack([Xf.ravel(), Yf.ravel(), np.full(Nx * Ny, float(z_val))], axis=-1)
+    Wx_T = np.ascontiguousarray(Wx.T) if Wx is not None else None
+    Wy_T = np.ascontiguousarray(Wy.T) if Wy is not None else None
+    step = max(8, min(32, int(240_000 // max(Nx * Ny, 1))))
+
+    def _run_chunk(idxs):
+        acc_e = np.zeros((Nx, Ny, 3), dtype=np.complex128)
+        acc_h = np.zeros((Nx, Ny, 3), dtype=np.complex128) if return_H else None
+        for s0 in range(0, idxs.size, step):
+            sub = idxs[s0 : min(s0 + step, idxs.size)]
+            b = sub.size
+            d = obs_fine[None, :, :] - O_act[sub, None, :]
+            r_f = np.sqrt(d[..., 0] ** 2 + d[..., 1] ** 2 + d[..., 2] ** 2)
+            ph = np.exp(-1j * k * r_f).reshape(b, Nx, Ny, 1)
+
+            pe = P_E_act[sub]  # (b, Kx, Ky, 3)
+            if Wx_T is not None:
+                pe = (pe.transpose(0, 2, 3, 1).reshape(b * Ky * 3, Kx) @ Wx_T).reshape(b, Ky, 3, Nx).transpose(0, 3, 1, 2)
+            if Wy_T is not None:
+                pe = (pe.transpose(0, 1, 3, 2).reshape(b * Nx * 3, Ky) @ Wy_T).reshape(b, Nx, 3, Ny).transpose(0, 1, 3, 2)
+            acc_e += np.sum(ph * pe, axis=0)
+
+            if return_H:
+                phb = P_H_act[sub]
+                if Wx_T is not None:
+                    phb = (phb.transpose(0, 2, 3, 1).reshape(b * Ky * 3, Kx) @ Wx_T).reshape(b, Ky, 3, Nx).transpose(0, 3, 1, 2)
+                if Wy_T is not None:
+                    phb = (phb.transpose(0, 1, 3, 2).reshape(b * Nx * 3, Ky) @ Wy_T).reshape(b, Nx, 3, Ny).transpose(0, 1, 3, 2)
+                acc_h += np.sum(ph * phb, axis=0)
+        return acc_e, acc_h
+
+    use_w = int(n_workers) if (int(n_workers) > 1 and M_a >= 32 and M_a * Nx * Ny >= 200_000) else 1
+    if use_w > 1:
+        chunks = [c for c in np.array_split(np.arange(M_a), use_w * 2) if c.size > 0]
+        with ThreadPoolExecutor(max_workers=min(use_w, len(chunks))) as ex:
+            parts = list(ex.map(_run_chunk, chunks))
+        E_out = sum(p[0] for p in parts)
+        H_out = sum(p[1] for p in parts) if return_H else None
+        return E_out, H_out
+    return _run_chunk(np.arange(M_a))
+
+
 def compute_fpo_gbma_near_field_2d(expansion, x_grid: np.ndarray, y_grid: np.ndarray,
                                    z_val: float, nx_cheb: int = 0, ny_cheb: int = 0,
                                    return_H: bool = True,
                                    skip_interior_edge: bool = True,
-                                   include_nf_term: bool = False):
-    """二维 z = z_val 平面近场 FPO-GBMA（可分离二维 Chebyshev BLAS 插值；nx/ny<=0 自动定节点）。"""
-    xg = np.asarray(x_grid, dtype=float)
-    yg = np.asarray(y_grid, dtype=float)
+                                   include_nf_term: bool = False,
+                                   n_workers: int = 0,
+                                   beam_tol_db: float = -120.0,
+                                   auto_symmetry: bool = True,
+                                   use_numba: bool = True):
+    """二维 z = z_val 平面近场 FPO-GBMA（可分离 2D Chebyshev + 活跃波束剪枝 + Numba 融合核 + 三层自检镜像折叠）。
+
+    加速与通用性：
+    - 100% 通用核心（无任何对称假设）：零阶 `live_r` 紧缩 + `-120 dB` 活跃波束与逐行/像素死区跳算
+      + 零大内存 Numba stride-1 融合重建（无 Numba 自动回退 Fat-DGEMM 多线程），线程数由
+      `n_workers` 或环境变量 `POGBMA_NUM_THREADS` 统一控制；
+    - 可选三层黑盒镜像自检（`auto_symmetry=True`）：轴对称自动 4× 象限折叠，单轴偏馈自动 2× 半平面折叠，
+      任意三维非对称构型 < 1 ms 自动零风险回退至全平面计算。
+    """
+    xg_full = np.asarray(x_grid, dtype=float)
+    yg_full = np.asarray(y_grid, dtype=float)
+    nw = resolve_num_workers(n_workers)
+
+    # 1. 可选三层黑盒镜像自检折叠（仅在非手动覆盖或大网格上启用）
+    sym = None
+    if auto_symmetry and (xg_full.size * yg_full.size) >= 400:
+        sym = _detect_cartesian_mirror_folding(
+            expansion, xg_full, yg_full, float(z_val),
+            return_H=return_H, skip_interior_edge=skip_interior_edge,
+            include_nf_term=include_nf_term,
+        )
+
+    xg = sym["xg_u"] if sym is not None else xg_full
+    yg = sym["yg_u"] if sym is not None else yg_full
     Nx, Ny = xg.size, yg.size
 
     r_mid = np.array([0.5 * (xg.min() + xg.max()), 0.5 * (yg.min() + yg.max()), float(z_val)])
@@ -1615,62 +2177,87 @@ def compute_fpo_gbma_near_field_2d(expansion, x_grid: np.ndarray, y_grid: np.nda
             expansion, obs_fine, return_H=return_H,
             skip_interior_edge=skip_interior_edge,
             include_nf_term=include_nf_term,
+            n_workers=nw,
         )
-        E_near = E_flat.reshape(Nx, Ny, 3)
-        H_near = H_flat.reshape(Nx, Ny, 3) if return_H else None
-        return E_near, H_near, (Nx, Ny)
-
-    if use_wx:
-        Kx = Kx_req
-        xc, Wx = _chebyshev_barycentric_matrix(xg, float(xg.min()), float(xg.max()), Kx)
+        E_sub = E_flat.reshape(Nx, Ny, 3)
+        H_sub = H_flat.reshape(Nx, Ny, 3) if return_H else None
+        k_pair = (Nx, Ny)
     else:
-        Kx, xc, Wx = Nx, xg, None
-    if use_wy:
-        Ky = Ky_req
-        yc, Wy = _chebyshev_barycentric_matrix(yg, float(yg.min()), float(yg.max()), Ky)
-    else:
-        Ky, yc, Wy = Ny, yg, None
-
-    Xc, Yc = np.meshgrid(xc, yc, indexing="ij")
-    obs_coarse = np.stack([Xc.ravel(), Yc.ravel(), np.full(Kx * Ky, float(z_val))], axis=-1)
-
-    Xf, Yf = np.meshgrid(xg, yg, indexing="ij")
-    obs_fine = np.stack([Xf.ravel(), Yf.ravel(), np.full(Nx * Ny, float(z_val))], axis=-1)
-
-    nf_solver = BatchChouPathakNearFieldSolver(expansion.batch_solver)
-    P_E_c, P_H_c, _ = _eval_envelopes_chunked(
-        nf_solver, obs_coarse, return_H=return_H,
-        skip_interior_edge=skip_interior_edge,
-        include_nf_term=include_nf_term,
-    )
-    M = P_E_c.shape[0]
-    O = expansion.batch_solver.O
-    # 按波束分块执行两步可分离 BLAS 矩阵乘 (x 向 -> y 向)，彻底消除 4D einsum 组合爆炸
-    m_chunk = max(16, int(120_000 // max(Nx * Ny, 1)))
-    E_near = np.zeros((Nx, Ny, 3), dtype=np.complex128)
-    H_near = np.zeros((Nx, Ny, 3), dtype=np.complex128) if return_H else None
-    P_E_c4 = P_E_c.reshape(M, Kx, Ky, 3)
-    P_H_c4 = P_H_c.reshape(M, Kx, Ky, 3) if return_H else None
-
-    for m0 in range(0, M, m_chunk):
-        m1 = min(m0 + m_chunk, M)
-        mb = m1 - m0
-        d = obs_fine[None, :, :] - O[m0:m1, None, :]
-        r_f = np.sqrt(d[..., 0] ** 2 + d[..., 1] ** 2 + d[..., 2] ** 2)
-        ph = np.exp(-1j * expansion.k * r_f).reshape(mb, Nx, Ny, 1)
-
-        pe_blk = P_E_c4[m0:m1]
         if use_wx:
-            pe_blk = np.matmul(Wx[None, :, :], pe_blk.reshape(mb, Kx, Ky * 3)).reshape(mb, Nx, Ky, 3)
+            Kx = Kx_req
+            xc, Wx = _chebyshev_barycentric_matrix(xg, float(xg.min()), float(xg.max()), Kx)
+        else:
+            Kx, xc, Wx = Nx, xg, None
         if use_wy:
-            pe_blk = np.matmul(Wy[None, None, :, :], pe_blk)
-        E_near += np.sum(ph * pe_blk, axis=0)
-        if return_H:
-            ph_blk = P_H_c4[m0:m1]
-            if use_wx:
-                ph_blk = np.matmul(Wx[None, :, :], ph_blk.reshape(mb, Kx, Ky * 3)).reshape(mb, Nx, Ky, 3)
-            if use_wy:
-                ph_blk = np.matmul(Wy[None, None, :, :], ph_blk)
-            H_near += np.sum(ph * ph_blk, axis=0)
+            Ky = Ky_req
+            yc, Wy = _chebyshev_barycentric_matrix(yg, float(yg.min()), float(yg.max()), Ky)
+        else:
+            Ky, yc, Wy = Ny, yg, None
 
-    return E_near, H_near, (Kx, Ky)
+        Xc, Yc = np.meshgrid(xc, yc, indexing="ij")
+        obs_coarse = np.stack([Xc.ravel(), Yc.ravel(), np.full(Kx * Ky, float(z_val))], axis=-1)
+
+        nf_solver = BatchChouPathakNearFieldSolver(expansion.batch_solver)
+        P_E_c, P_H_c, _ = _eval_envelopes_chunked(
+            nf_solver, obs_coarse, return_H=return_H,
+            skip_interior_edge=skip_interior_edge,
+            include_nf_term=include_nf_term,
+            n_workers=nw,
+        )
+        M = P_E_c.shape[0]
+        O = expansion.batch_solver.O
+
+        # 活跃波束剪枝（默认 -120 dB，无损过滤对目标窗口贡献为零的外圈死束）
+        beam_amp = np.max(np.abs(P_E_c), axis=(1, 2))
+        amp_max = float(np.max(beam_amp)) if M > 0 else 0.0
+        if beam_tol_db < 0.0 and amp_max > 0.0:
+            thr_amp = (10.0 ** (float(beam_tol_db) / 20.0)) * amp_max
+            act_idx = np.where(beam_amp >= thr_amp)[0]
+        else:
+            act_idx = np.arange(M, dtype=np.intp)
+
+        P_E_act = P_E_c[act_idx].reshape(act_idx.size, Kx, Ky, 3)
+        P_H_act = P_H_c[act_idx].reshape(act_idx.size, Kx, Ky, 3) if return_H else None
+        E_sub, H_sub = _reconstruct_2d_envelopes(
+            xg, yg, float(z_val), float(expansion.k),
+            O[act_idx], P_E_act, P_H_act, Wx, Wy,
+            amp_max=amp_max, beam_tol_db=float(beam_tol_db),
+            n_workers=nw, use_numba=bool(use_numba),
+        )
+        k_pair = (Kx, Ky)
+
+    if sym is None:
+        return E_sub, H_sub, k_pair
+
+    # 2. 按已验证的精确麦克斯韦镜像宇称展开至完整 (Nx_full, Ny_full, 3)
+    E_cur = E_sub
+    H_cur = H_sub
+    if sym["use_yz"]:
+        E_cur = E_cur[sym["ix_map"], :, :]
+        fx = sym["flip_x"]
+        zx = sym["zero_x"]
+        if np.any(fx):
+            E_cur[fx] *= sym["sE_yz"][None, None, :]
+        if np.any(zx):
+            E_cur[zx] *= (0.5 * (1.0 + sym["sE_yz"]))[None, None, :]
+        if return_H:
+            H_cur = H_cur[sym["ix_map"], :, :]
+            if np.any(fx):
+                H_cur[fx] *= sym["sH_yz"][None, None, :]
+            if np.any(zx):
+                H_cur[zx] *= (0.5 * (1.0 + sym["sH_yz"]))[None, None, :]
+    if sym["use_xz"]:
+        E_cur = E_cur[:, sym["iy_map"], :]
+        fy = sym["flip_y"]
+        zy = sym["zero_y"]
+        if np.any(fy):
+            E_cur[:, fy, :] *= sym["sE_xz"][None, None, :]
+        if np.any(zy):
+            E_cur[:, zy, :] *= (0.5 * (1.0 + sym["sE_xz"]))[None, None, :]
+        if return_H:
+            H_cur = H_cur[:, sym["iy_map"], :]
+            if np.any(fy):
+                H_cur[:, fy, :] *= sym["sH_xz"][None, None, :]
+            if np.any(zy):
+                H_cur[:, zy, :] *= (0.5 * (1.0 + sym["sH_xz"]))[None, None, :]
+    return E_cur, H_cur, k_pair

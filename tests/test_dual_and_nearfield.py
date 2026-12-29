@@ -700,6 +700,197 @@ class TestDualAndNearField(unittest.TestCase):
         self.assertLess(float(safe_db(np.max(np.abs(E_t - E_s)) / np.max(np.abs(E_s)))), -240.0)
         self.assertLess(float(safe_db(np.max(np.abs(H_t - H_s)) / np.max(np.abs(H_s)))), -240.0)
 
+    def test_nearfield_2d_numba_symmetry_and_thread_env(self):
+        """验证统一线程开关、Numba/NumPy 2D 融合重建一致，以及三层镜像自检在轴对称/偏馈/非对称上的零误判性。"""
+        import os
+        from types import SimpleNamespace
+        from pogbma.solvers.gbma.nearfield import (
+            resolve_num_workers,
+            _detect_cartesian_mirror_folding,
+            compute_fpo_gbma_near_field_2d,
+        )
+        from pogbma.solvers.gbma.farfield import build_gbma_expansion
+
+        # 1. POGBMA_NUM_THREADS 统一线程控制
+        old_env = os.environ.get("POGBMA_NUM_THREADS")
+        try:
+            os.environ["POGBMA_NUM_THREADS"] = "1"
+            self.assertEqual(resolve_num_workers(0), 1)
+            self.assertEqual(resolve_num_workers(3), 3)
+            os.environ["POGBMA_NUM_THREADS"] = "4"
+            self.assertEqual(resolve_num_workers(0), 4)
+        finally:
+            if old_env is None:
+                os.environ.pop("POGBMA_NUM_THREADS", None)
+            else:
+                os.environ["POGBMA_NUM_THREADS"] = old_env
+
+        freq, D, F, z_plane = 15e9, 1.4, 1.0, 2.2
+        # 2. 轴对称单反: 三层自检应同时触发 xz+yz (4× 象限折叠)，且 Numba/NumPy 与折叠/全平面严格一致
+        feed_ax = ComplexGaussianFeed(freq, edge_angle_deg=35.0, edge_taper_db=-12.0, pol_angle_deg=0.0)
+        cfg_ax = SimpleNamespace(
+            freq=freq, D=D, F=F, offset_x=0.0, offset_y=0.0,
+            gbma_beam_mode="hex_fft", gbma_hex_w_scale=0.80, gbma_hex_spacing_ratio=0.85,
+            gbma_dual_pol=True, gbma_higher_order=False,
+        )
+        exp_ax = build_gbma_expansion(feed_ax, cfg_ax, verbose=False)
+        xg = np.linspace(-0.5, 0.5, 41)
+        yg = np.linspace(-0.5, 0.5, 41)
+        sym_ax = _detect_cartesian_mirror_folding(exp_ax, xg, yg, z_plane, True, True, True)
+        self.assertIsNotNone(sym_ax)
+        self.assertTrue(sym_ax["use_xz"] and sym_ax["use_yz"])
+
+        E_full_np, H_full_np, _ = compute_fpo_gbma_near_field_2d(
+            exp_ax, xg, yg, z_plane, nx_cheb=0, ny_cheb=0,
+            return_H=True, include_nf_term=True, n_workers=2,
+            auto_symmetry=False, use_numba=False,
+        )
+        E_full_nb, H_full_nb, _ = compute_fpo_gbma_near_field_2d(
+            exp_ax, xg, yg, z_plane, nx_cheb=0, ny_cheb=0,
+            return_H=True, include_nf_term=True, n_workers=2,
+            auto_symmetry=False, use_numba=True,
+        )
+        E_sym_nb, H_sym_nb, _ = compute_fpo_gbma_near_field_2d(
+            exp_ax, xg, yg, z_plane, nx_cheb=0, ny_cheb=0,
+            return_H=True, include_nf_term=True, n_workers=2,
+            auto_symmetry=True, use_numba=True,
+        )
+        pk_e = float(np.max(np.abs(E_full_np)))
+        pk_h = float(np.max(np.abs(H_full_np)))
+        self.assertLess(float(safe_db(np.max(np.abs(E_full_nb - E_full_np)) / pk_e)), -110.0)
+        self.assertLess(float(safe_db(np.max(np.abs(H_full_nb - H_full_np)) / pk_h)), -110.0)
+        self.assertLess(float(safe_db(np.max(np.abs(E_sym_nb - E_full_np)) / pk_e)), -85.0)
+        self.assertLess(float(safe_db(np.max(np.abs(H_sym_nb - H_full_np)) / pk_h)), -85.0)
+
+        # 3. 单轴偏馈 (ox=0.8m, oy=0, pol=90°): 应自动只触发 xz 镜像 (2× 半平面折叠)，不误触 yz
+        feed_off = ComplexGaussianFeed(freq, edge_angle_deg=35.0, edge_taper_db=-12.0, pol_angle_deg=90.0)
+        cfg_off = SimpleNamespace(
+            freq=freq, D=D, F=F, offset_x=0.8, offset_y=0.0,
+            gbma_beam_mode="hex_fft", gbma_hex_w_scale=0.80, gbma_hex_spacing_ratio=0.85,
+            gbma_dual_pol=True, gbma_higher_order=False,
+        )
+        exp_off = build_gbma_expansion(feed_off, cfg_off, verbose=False)
+        xg_off = np.linspace(0.3, 1.3, 41)
+        sym_off = _detect_cartesian_mirror_folding(exp_off, xg_off, yg, z_plane, True, True, True)
+        self.assertIsNotNone(sym_off)
+        self.assertTrue(sym_off["use_xz"])
+        self.assertFalse(sym_off["use_yz"])
+        E_off_full, H_off_full, _ = compute_fpo_gbma_near_field_2d(
+            exp_off, xg_off, yg, z_plane, nx_cheb=0, ny_cheb=0,
+            return_H=True, include_nf_term=True, n_workers=2,
+            auto_symmetry=False, use_numba=True,
+        )
+        E_off_sym, H_off_sym, _ = compute_fpo_gbma_near_field_2d(
+            exp_off, xg_off, yg, z_plane, nx_cheb=0, ny_cheb=0,
+            return_H=True, include_nf_term=True, n_workers=2,
+            auto_symmetry=True, use_numba=True,
+        )
+        self.assertLess(float(safe_db(np.max(np.abs(E_off_sym - E_off_full)) / np.max(np.abs(E_off_full)))), -55.0)
+        self.assertLess(float(safe_db(np.max(np.abs(H_off_sym - H_off_full)) / np.max(np.abs(H_off_full)))), -55.0)
+        # 且折叠结果本身严格满足 xz 电磁镜像宇称 (< -240 dB)
+        self.assertLess(
+            float(safe_db(np.max(np.abs(E_off_sym[:, ::-1, :] - E_off_sym * np.array([-1.0, 1.0, -1.0]))) / np.max(np.abs(E_off_sym)))),
+            -240.0,
+        )
+
+        # 4. 斜极化非对称构型 (ox=0.8m, pol=33°): 三层校验必须拒绝折叠（返回 None），零风险回退全平面
+        feed_asym = ComplexGaussianFeed(freq, edge_angle_deg=35.0, edge_taper_db=-12.0, pol_angle_deg=33.0)
+        exp_asym = build_gbma_expansion(feed_asym, cfg_off, verbose=False)
+        sym_asym = _detect_cartesian_mirror_folding(exp_asym, xg_off, yg, z_plane, True, True, True)
+        self.assertIsNone(sym_asym)
+
+    def test_three_farfield_upgrades_zero_regression(self):
+        """回归验证三项远场加速改进零精度退化：
+        1. 无根号 dxdy 投影 + 12 点拉格朗日精简 2D-NUFFT-PO vs 2D Boag FPO (< -100 dB Max / -120 dB RMS);
+        2. VirtualAuxHexFFTExpansion 透传 dx_eff: 无形变命中 sheared_hex_2d_fft，赋形自动安全回退 2d_nufft;
+        3. SubreflectorGBMA.prepare_main_polar_cache 同心环 1D-FFT 缓存 + solve_hybrid_dual_far_field 对标 GRASP。
+        """
+        from pogbma.core.surface import ParabolicReflector, ShapedParabolicReflector
+        from pogbma.solvers.po.fpo_solver import (
+            project_po_current_dxdy,
+            compute_fpo_far_field_2d,
+            compute_po_far_field_2d_nufft,
+        )
+        from pogbma.solvers.gbma.dual_stage import solve_hybrid_dual_far_field
+        from pogbma.solvers.gbma.farfield_2d import compute_fpo_gbma_far_field_2d
+        from pogbma.solvers.gbma.virtual_aux import VirtualAuxHexFFTExpansion
+
+        # 1. 验证无根号 dxdy 投影代数恒等式 (机器精度 < 1e-14)
+        F_m, D_m = 6.0, 10.0
+        pos, nrm, wts, _ = generate_parabolic_quadrature(F_m, D_m, 24, 48, mesh_mode="polar_ring")
+        zx = pos[:, 0] / (2.0 * F_m)
+        zy = pos[:, 1] / (2.0 * F_m)
+        jac = np.sqrt(1.0 + zx * zx + zy * zy)
+        dxdy_w = wts / jac
+        rng = np.random.default_rng(42)
+        H_rand = rng.standard_normal(pos.shape) + 1j * rng.standard_normal(pos.shape)
+        Jw_std = 2.0 * np.cross(nrm, H_rand) * wts[:, None]
+        Jw_proj = project_po_current_dxdy(zx, zy, H_rand, dxdy_w)
+        self.assertLess(
+            float(np.linalg.norm(Jw_proj - Jw_std) / max(np.linalg.norm(Jw_std), 1e-30)),
+            1e-14,
+        )
+
+        # 2. 15 GHz 卡塞格伦双反: 检验 prepare_main_polar_cache + solve_hybrid_dual_far_field + 2D-NUFFT vs 2D-FPO
+        geom = build_cassegrain_geometry(10.0, 0.6, 0.5, 1.5)
+        feed = ComplexGaussianFeed(15.0e9, edge_angle_deg=geom["theta_s_deg"], edge_taper_db=-12.0)
+        hyp = HyperboloidReflector(
+            geom["a_h"], geom["b_h"], geom["z0_hyp"],
+            geom["rho_sub_max"], geom["z_F2"], geom["z_sub_rim"],
+        )
+        z_fn = lambda x, y: (x * x + y * y) / (4.0 * F_m)
+        F1 = np.array([0.0, 0.0, F_m], dtype=float)
+        sub_gb = SubreflectorGBMA(
+            feed, hyp, w_spot_lam=0.0, spacing_ratio=0.85, cone_margin=1.25,
+            reg=1e-10, dual_pol=True, match_mode="J", higher_order=True,
+        )
+        th_cut = np.linspace(-5.0, 5.0, 201)
+        u_lim = float(np.sin(np.deg2rad(5.0)))
+        u_1d = np.linspace(-u_lim, u_lim, 61)
+        hyb = solve_hybrid_dual_far_field(
+            sub_gb, F1,
+            main_mesh_builder=lambda p1, p2: generate_parabolic_quadrature(F_m, D_m, p1, p2, mesh_mode="polar_ring"),
+            z_func=z_fn, D_main=D_m, lam=feed.lam,
+            theta_deg=th_cut, phi_list=(0.0,), u_1d=u_1d, v_1d=u_1d,
+            k_rho=96, k_phi=8, field_accuracy_db=-80.0, prefer_2d_backend="nufft",
+        )
+        pm, nm, wm, Hm, _, _ = hyb["main_po"]
+        fpo_m = build_fpo_subdomains(pm, nm, wm, Hm, feed.k, D=D_m, n_sub=8)
+        E_fpo_2d, _, _ = compute_fpo_far_field_2d(fpo_m, u_1d, u_1d)
+        E_nuf_2d = hyb["E_2d"]
+        pk2 = float(np.max(np.abs(E_fpo_2d)))
+        self.assertEqual(hyb["info_2d"]["backend"], "2d_nufft")
+        self.assertLess(float(safe_db(np.max(np.abs(E_nuf_2d - E_fpo_2d)) / pk2)), -95.0)
+        self.assertLess(float(safe_db(np.sqrt(np.mean(np.abs(E_nuf_2d - E_fpo_2d) ** 2)) / pk2)), -120.0)
+
+        ref_path = ROOT / "data" / "grasp_ref" / "dual_grasp1.cut"
+        if ref_path.exists():
+            ref0 = load_cut_file(ref_path)[0]
+            e1h, e2h = project_polarization(hyb["cuts"][0.0][0], th_cut, 0.0, kind="ludwig3")
+            mh = compare_pattern_cuts(ref0, {"theta": th_cut, "phi": 0.0, "e1": e1h, "e2": e2h}, "co", (-5.0, 5.0))
+            self.assertLess(mh["max_amp_err_db"], -80.0)
+            self.assertLess(mh["rms_complex_err_db"], -92.0)
+
+        # 3. 验证 VirtualAuxHexFFTExpansion 透传 dx_eff: 无形变命中 sheared_hex_2d_fft，赋形自动安全回退 2d_nufft
+        aux = VirtualAuxHexFFTExpansion.from_subreflector_gbma(
+            sub_gb, geom, feed, theta_nyq_deg=4.5, dual_pol=True,
+        )
+        surf_plain = aux.propagate_to_surface(ParabolicReflector(F_m, D_m))
+        self.assertIsNotNone(surf_plain.dx_eff)
+        u_small = np.linspace(-np.sin(np.deg2rad(3.0)), np.sin(np.deg2rad(3.0)), 31)
+        E_hex, _, _, _, info_hex = compute_fpo_gbma_far_field_2d(surf_plain, u_small, u_small, prefer_backend="auto")
+        E_nuf, _, _, _, info_nuf = compute_fpo_gbma_far_field_2d(surf_plain, u_small, u_small, prefer_backend="2d_nufft")
+        self.assertEqual(info_hex["backend"], "sheared_hex_2d_fft")
+        self.assertEqual(info_nuf["backend"], "2d_nufft")
+        self.assertLess(float(safe_db(np.max(np.abs(E_hex - E_nuf)) / np.max(np.abs(E_hex)))), -95.0)
+
+        # 赋形面导致射线落点偏离均匀六边形晶格 -> 必须自动安全回退 2d_nufft（零错配风险）
+        shaped = ShapedParabolicReflector(F_m, D_m, zernike_terms=[(2, 0, 0.04)])
+        surf_shaped = aux.propagate_to_surface(shaped)
+        E_sh, _, _, _, info_sh = compute_fpo_gbma_far_field_2d(surf_shaped, u_small, u_small, prefer_backend="auto")
+        self.assertEqual(info_sh["backend"], "2d_nufft")
+        self.assertTrue(np.all(np.isfinite(E_sh)))
+
 
 if __name__ == "__main__":
     unittest.main()

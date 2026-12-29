@@ -5,6 +5,9 @@ from pogbma.solvers.po.fpo_solver import (
     _chebyshev_barycentric_matrix,
     build_fpo_subdomains,
     compute_fpo_far_field,
+    project_po_current_dxdy,
+    compute_fpo_far_field_2d,
+    compute_po_far_field_2d_nufft,
 )
 from pogbma.solvers.po.fpo_nearfield import (
     _periodic_trig_interp_matrix,
@@ -41,6 +44,9 @@ __all__ = [
     "compute_po_far_field",
     "build_fpo_subdomains",
     "compute_fpo_far_field",
+    "project_po_current_dxdy",
+    "compute_fpo_far_field_2d",
+    "compute_po_far_field_2d_nufft",
     "compute_spillover",
     "compute_po_near_field",
     "compute_fpo_near_field_cut",

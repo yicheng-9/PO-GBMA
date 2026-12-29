@@ -64,6 +64,7 @@ def analytically_shift_beams_to_surface(
     dual_pol: bool = True,
     allow_negative: bool = True,
     higher_order: bool = False,
+    dx_eff: float | None = None,
 ) -> "PropagatedSurfaceGBMA":
     """将已冻结的 3D 自由空间高斯波束集沿各自射线解析推进至任意光滑/赋形反射面并构建批量求解器。"""
     t0 = time.perf_counter()
@@ -116,6 +117,7 @@ def analytically_shift_beams_to_surface(
         max_w_ratio=float(np.max(w_new / np.maximum(w_aux, 1e-30))) if len(ds) else 1.0,
         ray_shift_time_ms=dt_ms,
         dual_pol=dual_pol,
+        dx_eff=dx_eff,
     )
 
 
@@ -141,6 +143,7 @@ class PropagatedSurfaceGBMA:
         max_w_ratio: float,
         ray_shift_time_ms: float,
         dual_pol: bool = True,
+        dx_eff: float | None = None,
     ):
         self.refl = refl
         self.batch_solver = batch_solver
@@ -161,6 +164,7 @@ class PropagatedSurfaceGBMA:
         self.max_w_ratio = float(max_w_ratio)
         self.ray_shift_time_ms = float(ray_shift_time_ms)
         self.dual_pol = bool(dual_pol)
+        self.dx_eff = None if dx_eff is None else float(dx_eff)
         self.beams = [None] * len(O_k)
 
 
@@ -493,4 +497,5 @@ class VirtualAuxHexFFTExpansion:
             dual_pol=self.dual_pol,
             allow_negative=allow_negative,
             higher_order=bool(higher_order),
+            dx_eff=self.dx_eff,
         )
