@@ -105,8 +105,22 @@ class ComplexGaussianFeed:
         y = d @ yf
         z = d @ zf
 
-        z_c = z + 1j * self.b
-        R = np.sqrt(x * x + y * y + z_c * z_c)
+        rho2 = x * x + y * y
+        # 在束腰平面 z≈0 且支割圆盘内 (ρ < b) 显式固定 z = 0+ 分支，防止 IEEE-754 负零 (-0.0) 触发
+        # sqrt(ρ²-b²+j2bz) 在 +j√(b²-ρ²) 与 -j√(b²-ρ²) 之间符号跳变（Heyman & Felsen 2001 Beam Cut）。
+        z_eff = np.where((np.abs(z) < 1e-14) & (rho2 < self.b * self.b), 0.0, z)
+        z_c = z_eff + 1j * self.b
+        R2 = rho2 + z_c * z_c
+        # 确保圆盘内虚部非负零，强制选定正向外行波分支 Re(R) >= 0 且 z=0+, ρ<b 时 Im(R) > 0
+        R2 = np.where(
+            (np.abs(z_eff) < 1e-14) & (rho2 < self.b * self.b),
+            (rho2 - self.b * self.b) + 0.0j,
+            R2,
+        )
+        R = np.sqrt(R2)
+        flip_branch = (R.real < 0.0) | ((np.abs(R.real) < 1e-14) & (R.imag < 0.0) & (z_eff >= 0.0))
+        if np.any(flip_branch):
+            R = np.where(flip_branch, -R, R)
         if np.any(np.abs(R) < 1e-12):
             raise ValueError("采样点落入复源点奇异环 (z_f=0, ρ_f=b)")
 
@@ -142,6 +156,31 @@ class ComplexGaussianFeed:
             + f1[:, None] * R_cross_pe
         )
         return E, H
+
+    def check_scatterer_clearance(self, positions, focus, feed_axis, safety_factor: float = 2.0) -> dict:
+        """检查散射体/采样点与复源点支割圆盘 (z_f=0, ρ<=b) 的几何净空约束 (建议 d_min > 2b)。"""
+        positions = np.atleast_2d(np.asarray(positions, dtype=float))
+        focus = np.asarray(focus, dtype=float)
+        xf, yf, zf = build_feed_frame(feed_axis)
+        d = positions - focus
+        x = d @ xf
+        y = d @ yf
+        z = d @ zf
+        rho = np.hypot(x, y)
+        r_dist = np.sqrt(rho * rho + z * z)
+        # 到圆盘 (z=0, ρ<=b) 的精确欧氏距离
+        radial_excess = np.maximum(rho - self.b, 0.0)
+        dist_to_disc = np.hypot(radial_excess, z)
+        min_center_dist = float(np.min(r_dist))
+        min_disc_dist = float(np.min(dist_to_disc))
+        b_safe = max(self.b, 1e-30)
+        return {
+            "b": float(self.b),
+            "min_center_dist": min_center_dist,
+            "min_disc_dist": min_disc_dist,
+            "clearance_ratio": min_center_dist / b_safe,
+            "is_safe": bool(min_center_dist > float(safety_factor) * self.b and min_disc_dist > 0.5 * self.b),
+        }
 
 
 def verify_feed_physics(feed: ComplexGaussianFeed, focus, feed_axis, verbose: bool = True) -> dict:

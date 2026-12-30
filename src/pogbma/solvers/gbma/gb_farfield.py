@@ -165,6 +165,16 @@ class FarFieldDecompositionResult:
     c_far: np.ndarray
     lsq_rel_err: float
     eq19_satisfied: bool
+    w_over_a: float = 0.0
+    spot_mode: str = "w_scale"
+    paraxial_floor_hit: bool = False
+
+
+_ACCURACY_TIER_W_OVER_A = {
+    "standard": 0.30,   # -45 ~ -55 dB (Chou-Pathak 论文图级, ~31-61 束, O(1) 频率无关)
+    "high": 0.20,       # -60 ~ -65 dB (高精度工程级, ~85-150 束)
+    "reference": 0.13,  # -70 dB+ (复场基准级, ~220-400 束)
+}
 
 
 def decompose_feed_farfield(
@@ -177,9 +187,19 @@ def decompose_feed_farfield(
     oversample: float = 2.0,
     w_scale: float | None = 1.25,
     dtheta_factor: float = 0.78,
+    spot_mode: str = "w_scale",
+    accuracy_tier: str = "high",
+    w_over_a: float | None = None,
 ) -> FarFieldDecompositionResult:
-    """执行 Chou et al. (2001) 第 II 节的馈源远场高斯波束展开。"""
+    """执行 Chou et al. (2001) 第 II 节的馈源远场高斯波束展开。
+
+    spot_mode:
+    - `'w_scale'`（默认，100% 向后兼容）：按 `w_scale * w_min` 或 `w_rel` 在 Chou (2001) 窗口内选斑；
+    - `'geometry_ratio'` / `'accuracy_tier'`：按口径几何比 `w / a`（配合 $w \\ge 3\\lambda$ 旁轴硬下界）
+      自动选斑，使标准焦点抛物面在 50–100 GHz 超电大口径上保持 $M = O(1)$ 频率无关。
+    """
     k = float(feed.k)
+    lam = float(2.0 * np.pi / k)
     W = reflector.focus()
     O_c = reflector.center()
     zf_vec = O_c - W
@@ -189,16 +209,40 @@ def decompose_feed_farfield(
     theta_rim = reflector.theta_extent(W, zf_hat)
     theta_max = float(theta_rim * cone_margin)
 
+    a_refl = 0.5 * float(reflector.D)
     w_min = float(np.sqrt(4.0 * df / k))
     w_max = float(reflector.D / 4.0)
+    w_parax_min = 3.0 * lam
     eq19_ok = (w_min <= w_max)
-    if eq19_ok:
-        if w_scale is not None:
-            w = float(np.clip(float(w_scale) * w_min, w_min * 1.001, w_max))
+    sm = str(spot_mode).strip().lower()
+    paraxial_floor_hit = False
+
+    if sm in ("geometry_ratio", "accuracy_tier"):
+        if w_over_a is not None:
+            ratio = float(w_over_a)
         else:
-            w = w_min + float(np.clip(w_rel, 0.0, 1.0)) * (w_max - w_min)
+            tier_key = str(accuracy_tier).strip().lower()
+            if tier_key not in _ACCURACY_TIER_W_OVER_A:
+                raise ValueError(
+                    f"accuracy_tier 只能为 {tuple(_ACCURACY_TIER_W_OVER_A)}，当前为 {accuracy_tier!r}"
+                )
+            ratio = _ACCURACY_TIER_W_OVER_A[tier_key]
+        w_target = ratio * a_refl
+        w_lower = max(w_min * 1.001, w_parax_min)
+        if w_target < w_parax_min:
+            paraxial_floor_hit = True
+        w = float(np.clip(w_target, w_lower, max(w_max, w_lower)))
+    elif sm == "w_scale":
+        if eq19_ok:
+            if w_scale is not None:
+                w = float(np.clip(float(w_scale) * w_min, w_min * 1.001, w_max))
+            else:
+                w = w_min + float(np.clip(w_rel, 0.0, 1.0)) * (w_max - w_min)
+        else:
+            w = w_min * 1.001
+        paraxial_floor_hit = bool(w < w_parax_min)
     else:
-        w = w_min * 1.001
+        raise ValueError(f"spot_mode 只能为 'w_scale'/'geometry_ratio'/'accuracy_tier'，当前为 {spot_mode!r}")
 
     kw2_4 = k * (w ** 2) / 4.0
     disc = max(kw2_4 ** 2 - df ** 2, 0.0)
@@ -264,4 +308,7 @@ def decompose_feed_farfield(
         c_far=c_far_kept,
         lsq_rel_err=lsq_rel,
         eq19_satisfied=eq19_ok,
+        w_over_a=float(w / max(a_refl, 1e-30)),
+        spot_mode=sm,
+        paraxial_floor_hit=paraxial_floor_hit,
     )

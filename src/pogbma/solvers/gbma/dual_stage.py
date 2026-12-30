@@ -144,6 +144,170 @@ def subreflector_spatial_bandwidth_deg(
     return float(np.rad2deg(np.arcsin(min(sin_nyq, 0.95))))
 
 
+def compute_aperture_dof_metrics(
+    a_main: float,
+    lam: float,
+    theta_bw_deg: float,
+    n_beams_used: int,
+    theta_cone_deg: float = 25.0,
+    r_sub: float | None = None,
+    alpha_sub_deg: float | None = None,
+    eta_redundancy: float = 1.23,
+) -> dict:
+    """计算主面 Landau-Pollak 电磁自由度下界、光学扩展量与相对平面 4D Gabor 的压缩比。
+
+    理论依据：
+    - Bucci & Franceschetti (IEEE TAP 1989) & Martini & Maci (PIER 2015, §2 & §6)：
+      * 主面口径空间-带宽积（独立双极化波束节点下界）：P_DoF = π² (a / λ)² sin²(θ_bw)
+      * 平面 4D Gabor（不剥离球面波载波）原始下界：P_DoF,flat = π² (a / λ)² sin²(θ_cone)
+      * 副面最小球限角锥 CSP 界（含 -20 dB 保护余角 δ ≈ 1.5√(2/(kb))）：
+        P_DoF^Ω' = (k r_sub η)² [1 - cos(α + δ)] / 2
+    """
+    a_lam = float(a_main) / max(float(lam), 1e-30)
+    sin_bw = float(np.sin(np.deg2rad(max(float(theta_bw_deg), 1e-3))))
+    sin_cone = float(np.sin(np.deg2rad(max(float(theta_cone_deg), 1e-3))))
+    p_dof_main = float((np.pi ** 2) * (a_lam ** 2) * (sin_bw ** 2))
+    p_dof_flat = float((np.pi ** 2) * (a_lam ** 2) * (sin_cone ** 2))
+    res = {
+        "p_dof_main": p_dof_main,
+        "n_dof_dual_pol": 2.0 * p_dof_main,
+        "n_beams_used": int(n_beams_used),
+        "redundancy_vs_dof": float(n_beams_used) / max(p_dof_main, 1.0),
+        "p_dof_flat_4d": p_dof_flat,
+        "dof_compression_vs_flat": p_dof_flat / max(p_dof_main, 1.0),
+        "theta_bw_deg": float(theta_bw_deg),
+    }
+    if r_sub is not None and alpha_sub_deg is not None and float(r_sub) > 0.0:
+        kr_sub = 2.0 * np.pi * float(r_sub) / max(float(lam), 1e-30)
+        delta_rad = 1.5 * float(np.sqrt(2.0 / max(kr_sub, 1e-12)))
+        alpha_tot = min(np.deg2rad(float(alpha_sub_deg)) + delta_rad, np.pi)
+        p_sub_cone = ((kr_sub * float(eta_redundancy)) ** 2) * 0.5 * (1.0 - float(np.cos(alpha_tot)))
+        res["p_dof_sub_cone"] = float(p_sub_cone)
+        res["delta_guard_deg"] = float(np.rad2deg(delta_rad))
+    return res
+
+
+def estimate_envelope_bandwidth_from_grid(
+    F_grid: np.ndarray,
+    a_main: float,
+    lam: float,
+    threshold_db: float = -55.0,
+    theta_min_deg: float = 1.5,
+    theta_max_deg: float | None = None,
+) -> dict:
+    """对口径圆盘内去球面载波慢变包络的 2D 网格 (N, N, 3) 做径向 Blackman-Harris 2D-FFT 频谱诊断。
+
+    采用旋转对称 4 项 Blackman-Harris 径向窗（r <= a_main，旁瓣 -92 dB，无矩形十字衍射伪影），
+    自动找出归一功率谱跌破 `threshold_db`（默认 -55 dB）时的有效空间带宽角 θ_eff,BW（度）。
+    """
+    F_arr = np.asarray(F_grid, dtype=np.complex128)
+    if F_arr.ndim != 3 or F_arr.shape[0] != F_arr.shape[1]:
+        raise ValueError(f"F_grid 形状应为 (N, N, C)，当前为 {F_arr.shape}")
+    N = int(F_arr.shape[0])
+    a_m = float(a_main)
+    lam_f = float(lam)
+    coords = np.linspace(-a_m, a_m, N, endpoint=False) + (a_m / N)
+    X, Y = np.meshgrid(coords, coords, indexing="ij")
+    t_rad = np.hypot(X, Y) / max(a_m, 1e-30)
+    in_disk = t_rad <= 1.0
+    t_c = np.where(in_disk, t_rad, 1.0)
+    win = np.where(
+        in_disk,
+        0.35875 + 0.48829 * np.cos(np.pi * t_c) + 0.14128 * np.cos(2.0 * np.pi * t_c) + 0.01168 * np.cos(3.0 * np.pi * t_c),
+        0.0,
+    )
+    Fw = F_arr * win[:, :, None]
+    spec = np.fft.fftshift(np.fft.fft2(Fw, axes=(0, 1)), axes=(0, 1))
+    pwr = np.sum(spec.real * spec.real + spec.imag * spec.imag, axis=-1)
+    pwr_max = max(float(np.max(pwr)), 1e-30)
+    pwr_db = 10.0 * np.log10(np.maximum(pwr / pwr_max, 1e-30))
+
+    ds = (2.0 * a_m) / float(N)
+    freqs = np.fft.fftshift(np.fft.fftfreq(N, d=ds))
+    U, V = np.meshgrid(freqs * lam_f, freqs * lam_f, indexing="ij")
+    sin_th = np.hypot(U, V)
+    sin_nyq_axis = float(lam_f / (2.0 * ds))
+
+    valid_k = sin_th <= min(sin_nyq_axis, 0.98)
+    if theta_max_deg is not None and float(theta_max_deg) > 0.0:
+        valid_k = valid_k & (sin_th <= float(np.sin(np.deg2rad(min(float(theta_max_deg), 85.0)))))
+    above = valid_k & (pwr_db >= float(threshold_db))
+    if np.any(above):
+        sin_eff = float(np.max(sin_th[above]))
+        th_raw = float(np.rad2deg(np.arcsin(min(sin_eff, 0.95))))
+    else:
+        th_raw = float(theta_min_deg)
+
+    th_eff = max(th_raw, float(theta_min_deg))
+    if theta_max_deg is not None and float(theta_max_deg) > 0.0:
+        th_eff = min(th_eff, float(theta_max_deg))
+
+    return {
+        "theta_eff_bw_deg": float(th_eff),
+        "theta_raw_deg": float(th_raw),
+        "threshold_db": float(threshold_db),
+        "n_grid": N,
+        "theta_nyq_grid_deg": float(np.rad2deg(np.arcsin(min(sin_nyq_axis, 0.999)))),
+    }
+
+
+def estimate_envelope_bandwidth_deg(
+    F_polar: np.ndarray,
+    a_eval: float,
+    a_main: float,
+    lam: float,
+    threshold_db: float = -55.0,
+    n_grid: int | None = None,
+    theta_min_deg: float = 1.5,
+    theta_max_deg: float | None = None,
+) -> dict:
+    """直接复用极坐标粗包络 F_polar (k_rho, k_phi, 3) 毫秒级估计主面去载波有效空间带宽角 θ_eff,BW（度）。
+
+    零额外 Stage 1 副面求值：要求 F_polar 定义在 `_chebyshev_barycentric_matrix(..., 0.0, a_eval, k_rho)`
+    对应的第一类切比雪夫径向节点上，插值至圆盘内 2D 网格并做旋转对称 Blackman-Harris 2D-FFT。
+    """
+    t0 = time.perf_counter()
+    F_p = np.asarray(F_polar, dtype=np.complex128)
+    k_rho, k_phi, n_comp = F_p.shape
+    a_ev = float(a_eval)
+    a_m = float(a_main)
+    lam_f = float(lam)
+
+    if n_grid is None:
+        cap_deg = 7.0 if (theta_max_deg is None or float(theta_max_deg) <= 0.0) else min(max(float(theta_max_deg), 5.5), 7.2)
+        sin_cap = float(np.sin(np.deg2rad(cap_deg)))
+        n_req = int(np.ceil(4.0 * (a_m / max(lam_f, 1e-30)) * sin_cap))
+        n_pow2 = 64
+        while n_pow2 < n_req and n_pow2 < 512:
+            n_pow2 *= 2
+        N = max(128, n_pow2)
+    else:
+        N = int(n_grid)
+
+    coords = np.linspace(-a_m, a_m, N, endpoint=False) + (a_m / N)
+    X, Y = np.meshgrid(coords, coords, indexing="ij")
+    R_g = np.hypot(X, Y)
+    in_disk = R_g <= (a_m + 1e-12)
+    r_in = np.minimum(R_g[in_disk], a_ev)
+    phi_in = np.mod(np.arctan2(Y[in_disk], X[in_disk]), 2.0 * np.pi)
+
+    _, W_rho = _chebyshev_barycentric_matrix(r_in, 0.0, a_ev, k_rho)
+    _, W_phi = _periodic_trig_interp_matrix(phi_in, k_phi)
+    tmp = (W_rho @ F_p.reshape(k_rho, -1)).reshape(r_in.size, k_phi, n_comp)
+    F_in = np.einsum("np,npc->nc", W_phi, tmp)
+
+    F_grid = np.zeros((N, N, n_comp), dtype=np.complex128)
+    F_grid[in_disk] = F_in
+    diag = estimate_envelope_bandwidth_from_grid(
+        F_grid, a_m, lam_f,
+        threshold_db=threshold_db,
+        theta_min_deg=theta_min_deg,
+        theta_max_deg=theta_max_deg,
+    )
+    diag["diag_time_ms"] = (time.perf_counter() - t0) * 1e3
+    return diag
+
+
 def _hex_disk_points(radius: float, dx: float) -> np.ndarray:
     """在圆盘 rho <= radius 上生成均匀六边形晶格点 (N, 2)，相邻间距严格等于 dx。"""
     dy = dx * np.sqrt(3.0) * 0.5
@@ -207,7 +371,7 @@ class SubreflectorGBMA:
             if self.higher_order:
                 w_opt_lam = float(np.clip(0.74 * ((R_sub / self.lam) ** 0.375), 3.2, 5.5))
             else:
-                w_opt_lam = float(np.clip(0.65 * ((R_sub / self.lam) ** 0.375), 2.8, 5.0))
+                w_opt_lam = float(np.clip(0.65 * ((R_sub / self.lam) ** 0.375), 3.0, 5.0))
             self.w_spot = float(min(w_opt_lam * self.lam, hyp_refl.D / 8.0))
         else:
             self.w_spot = float(min(float(w_spot_lam) * self.lam, hyp_refl.D / 8.0))
@@ -992,7 +1156,8 @@ class DualStageGBMAExpansion:
                  interp_k_rho: int = 0,
                  interp_k_phi: int = 0,
                  main_mode: str = "hex_fft",
-                 theta_nyq_deg: float = 2.2,
+                 theta_nyq_deg: float | str = 2.2,
+                 auto_bandwidth_db: float = -55.0,
                  spacing_ratio: float = 0.90,
                  test_spacing_ratio: float = 0.58,
                  rim_halo: float = 0.50,
@@ -1028,24 +1193,110 @@ class DualStageGBMAExpansion:
 
         w_min = float(np.sqrt(4.0 * df / self.k))
         w_max = float(self.refl.D / 4.0)
+        self.bw_diag: dict | None = None
+        self.dof_metrics: dict | None = None
+
+        # 解析 theta_nyq_deg：支持固定数值、<=0（泊松几何上界）以及 'auto' / 'auto_compact'（包络 2D-FFT 自适应谱带宽）
+        auto_spec_db: float | None = None
+        if isinstance(theta_nyq_deg, str):
+            mode_bw = theta_nyq_deg.strip().lower()
+            if mode_bw in ("auto", "auto_spectrum"):
+                auto_spec_db = float(auto_bandwidth_db)
+            elif mode_bw in ("auto_compact", "compact"):
+                auto_spec_db = -45.0
+            elif mode_bw in ("auto_geo", "geometric"):
+                theta_nyq_num = 0.0
+            else:
+                raise ValueError(
+                    f"theta_nyq_deg 字符串模式仅支持 'auto'/'auto_spectrum'/'auto_compact'/'auto_geo'，当前为 {theta_nyq_deg!r}"
+                )
+        else:
+            theta_nyq_num = float(theta_nyq_deg)
+
+        precomputed_polar: tuple[np.ndarray, np.ndarray, int, int, int] | None = None
 
         if self.main_mode == "hex_fft":
-            # 抛物面精确等圆几何不变量：口径平面均匀六边形晶格 + 外扩平滑延拓 + 单次 2D-FFT 去卷积（0 CG、零稀疏矩阵）
-            # 当 theta_nyq_deg <= 0 时自动取副面物理空间带宽截止角（与大扫角解耦，避免大扫角波束数爆炸）
-            th_nyq = (
-                subreflector_spatial_bandwidth_deg(geom, spacing_ratio=float(spacing_ratio))
-                if float(theta_nyq_deg) <= 0.0
-                else max(float(theta_nyq_deg), 0.5)
-            )
+            keep_halo = max(float(fft_keep_halo), 0.5)
+            taper_start = max(keep_halo, 2.5)
+            ext_halo = taper_start + max(float(fft_pad_width), 1.0)
+            z_sub_v = float(geom.get("z_sub_vertex", df))
+            th_geo_cap = subreflector_spatial_bandwidth_deg(geom, spacing_ratio=float(spacing_ratio))
+
+            if auto_spec_db is not None and use_polar_interp:
+                # 先仅用一次极坐标粗网格求副面去载波包络 F_vec_c（覆盖最大可能外扩半径），
+                # 零额外副面求值同时完成：1) -55/-45 dB 包络 2D-FFT 谱带宽诊断；2) 后续插值复用！
+                w_upper_est = 1.15 * w_min
+                a_safe_probe = float(np.sqrt(max(4.0 * df * 0.85 * z_sub_v, (a_main + w_upper_est) ** 2)))
+                a_probe = min(a_main + ext_halo * w_upper_est, a_safe_probe)
+                r_sub_p = 0.5 * float(geom["D_sub"])
+                z_rim_p = (a_main ** 2) / (4.0 * df)
+                d_sub_p = max(
+                    min(z_sub_v, float(np.hypot(max(a_main - r_sub_p, 0.0), float(geom["z_sub_rim"]) - z_rim_p))),
+                    0.5 * df,
+                )
+                sin_bw_p = max(r_sub_p / d_sub_p, float(np.sin(np.deg2rad(max(th_geo_cap, 2.0)))))
+                k_rho_p = (
+                    int(interp_k_rho)
+                    if int(interp_k_rho) > 0
+                    else max(48, int(np.ceil(1.35 * 0.5 * self.k * a_probe * sin_bw_p)) + 16)
+                )
+                k_phi_auto_p = (int(interp_k_phi) <= 0)
+                k_phi_p = 8 if k_phi_auto_p else int(interp_k_phi)
+                rho_c_p, _ = _chebyshev_barycentric_matrix(np.array([0.0]), 0.0, a_probe, k_rho_p)
+                z_main_fn_p = lambda x, y: (x * x + y * y) / (4.0 * df)
+
+                def _eval_ring_probe(phi_arr: np.ndarray):
+                    Rc_s, Pc_s = np.meshgrid(rho_c_p, phi_arr, indexing="ij")
+                    Xc_s, Yc_s = Rc_s * np.cos(Pc_s), Rc_s * np.sin(Pc_s)
+                    obs_s = np.stack([Xc_s.ravel(), Yc_s.ravel(), z_main_fn_p(Xc_s, Yc_s).ravel()], axis=-1)
+                    if hasattr(sub_gbma, "scattered_near_field_polar"):
+                        _, H_s, kb_s = sub_gbma.scattered_near_field_polar(
+                            rho_c_p, phi_arr, z_func=z_main_fn_p, return_E=False, return_H=True,
+                        )
+                    else:
+                        _, H_s = sub_gbma.scattered_near_field(obs_s, return_E=False, return_H=True)
+                        kb_s = k_rho_p
+                    r_s = np.linalg.norm(obs_s - W[None, :], axis=-1)
+                    F_s = (H_s * (self.k * r_s * np.exp(1j * self.k * r_s))[:, None]).reshape(
+                        k_rho_p, len(phi_arr), 3
+                    )
+                    return F_s, int(kb_s)
+
+                phi_c_p = (2.0 * np.pi / k_phi_p) * np.arange(k_phi_p, dtype=float)
+                F_vec_p, kb_p = _eval_ring_probe(phi_c_p)
+                if k_phi_auto_p and k_phi_p == 8:
+                    F_hat_p = np.fft.fft(F_vec_p, axis=1)
+                    e_tot_p = float(np.sum(np.abs(F_hat_p) ** 2))
+                    e_hi_p = float(np.sum(np.abs(F_hat_p[:, 3:6, :]) ** 2))
+                    if np.sqrt(e_hi_p / max(e_tot_p, 1e-30)) > 3e-3:
+                        F_odd_p, kb_odd_p = _eval_ring_probe(phi_c_p + (np.pi / 8.0))
+                        kb_p = max(kb_p, kb_odd_p)
+                        F_m_p = np.empty((k_rho_p, 16, 3), dtype=np.complex128)
+                        F_m_p[:, 0::2, :] = F_vec_p
+                        F_m_p[:, 1::2, :] = F_odd_p
+                        F_vec_p = F_m_p
+                        k_phi_p = 16
+
+                self.bw_diag = estimate_envelope_bandwidth_deg(
+                    F_vec_p, a_probe, a_main, self.lam,
+                    threshold_db=auto_spec_db,
+                    theta_min_deg=1.5,
+                    theta_max_deg=th_geo_cap,
+                )
+                th_nyq = float(self.bw_diag["theta_eff_bw_deg"])
+                precomputed_polar = (F_vec_p, float(a_probe), k_rho_p, k_phi_p, kb_p)
+            else:
+                th_nyq = (
+                    th_geo_cap
+                    if (auto_spec_db is not None or theta_nyq_num <= 0.0)
+                    else max(theta_nyq_num, 0.5)
+                )
+
             dx_target = self.lam / (2.0 * np.sin(np.deg2rad(th_nyq)))
             w_spot = float(np.clip(dx_target / spacing_ratio, 3.0 * self.lam, 1.15 * w_min))
             dx_eff = float(spacing_ratio * w_spot)
 
-            keep_halo = max(float(fft_keep_halo), 0.5)
-            taper_start = max(keep_halo, 2.5)
-            ext_halo = taper_start + max(float(fft_pad_width), 1.0)
             # 安全钳制外扩半径，确保延拓抛物面始终严格低于副面顶点
-            z_sub_v = float(geom.get("z_sub_vertex", df))
             a_safe_max = float(np.sqrt(max(4.0 * df * 0.85 * z_sub_v, (a_main + w_spot) ** 2)))
             max_halo_safe = max((a_safe_max - a_main) / max(w_spot, 1e-12), keep_halo + 0.5)
             if ext_halo > max_halo_safe:
@@ -1087,7 +1338,11 @@ class DualStageGBMAExpansion:
         elif self.main_mode == "local_sparse":
             # 抛物面精确几何恒等式：焦点发出的圆波束在口径平面 (x, y) 投影恒为严格圆斑 w_spot，
             # 因此直接在口径平面布均匀六边形晶格 + 0.5w 边缘环带，可消除边缘 sec²(θ_m/2) 拉伸失真并减少 ~20% 波束数
-            th_nyq = max(float(theta_nyq_deg), 0.5)
+            th_nyq = (
+                subreflector_spatial_bandwidth_deg(geom, spacing_ratio=float(spacing_ratio))
+                if (auto_spec_db is not None or theta_nyq_num <= 0.0)
+                else max(theta_nyq_num, 0.5)
+            )
             dx_target = self.lam / (2.0 * np.sin(np.deg2rad(th_nyq)))
             w_spot = float(np.clip(dx_target / spacing_ratio, 3.0 * self.lam, 1.15 * w_min))
             dx_eff = float(spacing_ratio * w_spot)
@@ -1172,7 +1427,7 @@ class DualStageGBMAExpansion:
             d_v = float(geom["z_sub_vertex"])
             d_r = float(np.hypot(max(a_main - r_sub, 0.0), float(geom["z_sub_rim"]) - z_main_rim))
             d_sub_main = max(min(d_v, d_r), 0.5 * df)
-            sin_bw = max(r_sub / d_sub_main, float(np.sin(np.deg2rad(max(float(theta_nyq_deg), 2.0)))))
+            sin_bw = max(r_sub / d_sub_main, float(np.sin(np.deg2rad(max(float(self.theta_nyq_deg), 2.0)))))
             k_rho_eff = max(48, int(np.ceil(1.35 * 0.5 * self.k * a_eval_span * sin_bw)) + 16)
         else:
             k_rho_eff = int(interp_k_rho)
@@ -1182,7 +1437,20 @@ class DualStageGBMAExpansion:
         self.interp_k_phi = k_phi_eff
 
         # 获取副面在主面测试点上的完整 3D 复矢量散射磁场 H_vec_test 与去相包络 F_vec_test
-        if use_polar_interp and (k_rho_eff * k_phi_eff < len(pts_test)):
+        if precomputed_polar is not None and float(np.max(np.hypot(pts_test[:, 0], pts_test[:, 1]))) <= float(precomputed_polar[1]) + 1e-9:
+            F_vec_c, a_probe_max, k_rho_eff, k_phi_eff, kb_used = precomputed_polar
+            self.interp_k_rho = k_rho_eff
+            self.interp_k_phi = k_phi_eff
+            rho_f = np.hypot(pts_test[:, 0], pts_test[:, 1])
+            phi_f = np.mod(np.arctan2(pts_test[:, 1], pts_test[:, 0]), 2.0 * np.pi)
+            _, W_rho = _chebyshev_barycentric_matrix(rho_f, 0.0, float(a_probe_max), k_rho_eff)
+            _, W_phi = _periodic_trig_interp_matrix(phi_f, k_phi_eff)
+            self.sub_k_rho_beam = int(kb_used)
+            self.n_sub_eval = int(kb_used) * k_phi_eff
+            tmp = (W_rho @ F_vec_c.reshape(k_rho_eff, -1)).reshape(len(pts_test), k_phi_eff, 3)
+            F_vec_test = np.einsum("np,npc->nc", W_phi, tmp)
+            H_vec_test = F_vec_test * (np.exp(-1j * self.k * r_test) / (self.k * r_test))[:, None]
+        elif use_polar_interp and (k_rho_eff * k_phi_eff < len(pts_test)):
             rho_f = np.hypot(pts_test[:, 0], pts_test[:, 1])
             phi_f = np.mod(np.arctan2(pts_test[:, 1], pts_test[:, 0]), 2.0 * np.pi)
             a_test = float(np.max(rho_f))
@@ -1566,8 +1834,29 @@ class DualStageGBMAExpansion:
             self.beams = [None] * M_b
         self.dtheta_deg = float(np.rad2deg(dtheta))
         self.n_test = len(pts_test)
+        # 计算并挂接辐射场物理自由度 N_DoF 与压缩比诊断（Bucci & Franceschetti 1989 / Martini & Maci 2015）
+        th_bw_for_dof = (
+            float(self.bw_diag["theta_eff_bw_deg"])
+            if self.bw_diag is not None
+            else float(self.theta_nyq_deg)
+        )
+        self.dof_metrics = compute_aperture_dof_metrics(
+            a_main=a_main,
+            lam=self.lam,
+            theta_bw_deg=th_bw_for_dof,
+            n_beams_used=len(self.O_k),
+            theta_cone_deg=float(geom.get("theta_m_deg", 25.0)),
+            r_sub=0.5 * float(geom["D_sub"]) if "D_sub" in geom else None,
+            alpha_sub_deg=float(geom.get("theta_m_deg", 25.0)) if "D_sub" in geom else None,
+        )
 
-    def propagate_to_surface(self, target_surface, allow_negative: bool = True, higher_order: bool | None = None):
+    def propagate_to_surface(
+        self,
+        target_surface,
+        allow_negative: bool = True,
+        higher_order: bool | None = None,
+        check_curvature: bool = False,
+    ):
         """零重展开：将当前已展开的冻结 3D 自由空间高斯波束集解析射线推进至任意赋形/目标反射面。"""
         from pogbma.solvers.gbma.virtual_aux import analytically_shift_beams_to_surface
 
@@ -1585,4 +1874,6 @@ class DualStageGBMAExpansion:
             dual_pol=self.dual_pol,
             allow_negative=allow_negative,
             higher_order=self.higher_order if higher_order is None else bool(higher_order),
+            dx_eff=self.dx_eff,
+            check_curvature=bool(check_curvature),
         )

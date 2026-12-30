@@ -3265,12 +3265,18 @@ class FarFieldGBExpansion:
                  w_rel: float = 0.25, cone_margin: float = 1.15,
                  n_beams_min: int | None = 55, reg: float = 1e-8,
                  verbose: bool = True, higher_order: bool = False,
-                 w_scale: float | None = 1.25):
+                 w_scale: float | None = 1.25,
+                 spot_mode: str = "w_scale",
+                 accuracy_tier: str = "high",
+                 w_over_a: float | None = None):
         self.feed = feed
         self.k = float(feed.k)
         self.refl = reflector
         self.w_rel = float(w_rel)
         self.w_scale = w_scale
+        self.spot_mode = str(spot_mode)
+        self.accuracy_tier = str(accuracy_tier)
+        self.w_over_a = w_over_a
         self.cone_margin = float(cone_margin)
         self.n_beams_min = n_beams_min
         self.reg = float(reg)
@@ -3296,6 +3302,9 @@ class FarFieldGBExpansion:
             n_beams_min=self.n_beams_min,
             reg=self.reg,
             w_scale=self.w_scale,
+            spot_mode=self.spot_mode,
+            accuracy_tier=self.accuracy_tier,
+            w_over_a=self.w_over_a,
         )
         self.decomp = dec
         self.b = dec.b

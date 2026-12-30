@@ -1045,3 +1045,55 @@ def compute_fpo_gbma_far_field_cuts(
     info["mode"] = "2d"
     info["n_phi"] = n_phi
     return cuts, info
+
+
+def recommend_farfield_engine(
+    n_phi: int = 3,
+    n_theta: int = 501,
+    is_dual: bool = True,
+    grid_2d_shape: tuple[int, int] | None = None,
+    D_over_lam: float = 500.0,
+    theta_max_deg: float = 5.0,
+    is_shaping_loop: bool = False,
+) -> dict:
+    """基于实测复杂度与 2D 节点-束数守恒权衡的统一远场引擎自动路由建议（对应论文第 4.3.4 节选型矩阵）。
+
+    规则摘要：
+    - 反复主面赋形迭代 (`is_shaping_loop=True`)：优先 `full_gbma_v2`（零重展开射线推进，单轮提速 7×–17×）；
+    - 双反射面大范围 2D 全立体图（网格点数 >= 6400 或切面数 >= 24）：优先 `hybrid_gbma_fpo`
+      （Stage 1+2 GBMA 算主面电流 + Stage 3 轴向 Chebyshev + 2D-NUFFT，50 GHz 201×201 仅 2.85 s）；
+    - 双反射面少切面（1–20 切面）：优先 `full_gbma_v2`（四级边缘复鞍点 + 自适应 `-55 dB` 选束，3 切面 0.25 s）；
+    - 单反射面低中频窄角（D/λ < 150 且 θ_max <= 8°）：优先 `fpo`；
+    - 单反射面超电大宽角（D/λ >= 300 或 θ_max >= 10°）：优先 `full_gbma_v2`（标准抛物面用 `geometry_ratio` 仅 37–91 束）。
+    """
+    n_2d = (int(grid_2d_shape[0]) * int(grid_2d_shape[1])) if grid_2d_shape is not None else 0
+    if is_shaping_loop:
+        return {
+            "engine": "full_gbma_v2",
+            "stage3_mode": "1d_cuts" if n_2d == 0 and int(n_phi) <= 12 else "2d_grid",
+            "reason": "主面赋形迭代场景下冻结虚拟等圆辅助面并做解析射线推进，零重展开单轮提速 7×–17×。",
+        }
+    if is_dual:
+        if n_2d >= 6400 or int(n_phi) >= 24:
+            return {
+                "engine": "hybrid_gbma_fpo",
+                "stage3_mode": "axial_cheb_2d_nufft",
+                "reason": "双反大网格 2D 立体图存在束数与 2D 角度节点守恒权衡，Hybrid GBMA-FPO（轴向 Chebyshev + 2D-NUFFT）耗时更低。",
+            }
+        return {
+            "engine": "full_gbma_v2",
+            "stage3_mode": "1d_cuts" if int(n_phi) <= 12 else "2d_grid",
+            "reason": "双反少切面分析优先 Full-GBMA V2（`-55 dB` 自适应包络选束 + 四级边缘复鞍点求解器）。",
+        }
+    # 单反射面路由
+    if float(D_over_lam) < 150.0 and float(theta_max_deg) <= 8.0 and n_2d == 0:
+        return {
+            "engine": "fpo",
+            "stage3_mode": "1d_cuts",
+            "reason": "低中频窄角单反直接自动收敛 FPO 常数开销更小。",
+        }
+    return {
+        "engine": "full_gbma_v2",
+        "stage3_mode": "1d_cuts" if n_2d == 0 and int(n_phi) <= 12 else "2d_grid",
+        "reason": "高电尺寸或宽角单反优先 GBMA（标准抛物面用 geometry_ratio 选斑 O(1) 束数即可反超 FPO）。",
+    }
